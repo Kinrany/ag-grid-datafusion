@@ -9,16 +9,21 @@ Serve [AG Grid](https://www.ag-grid.com/) Server-Side Row Model (SSRM) and Commu
 
 Pass any DataFusion `DataFrame` (Parquet, CSV, Arrow `RecordBatch`, object stores, or custom `TableProvider`) and translate AG Grid `GetRowsRequest` payloads into DataFusion logical plans and JSON row responses. Also compiles cleanly to `wasm32-unknown-unknown`!
 
-## Features (`v0.1.0`)
+## Features (`v0.2.0`)
 
 | Feature | Details |
 | --- | --- |
-| **Pagination** | Block slicing (`startRow`, `endRow`) with accurate `rowCount` |
+| **Pagination** | Block slicing (`startRow`, `endRow`) with accurate `rowCount` and deterministic tie-breaker sorting (`unique_key` / active group column) |
+| **Row Identity (`getRowId`)** | Collision-free synthetic `row_id_field` across leaf rows (positional `"r:<n>"` fallback, named `unique_key`, computed `unique_exprs`, optional `hide_unique_key`) and multi-level row groups, plus structured `RowId` parsing |
+| **Row Selection** | Resolve AG Grid SSRM `RowSelection` (`IServerSideSelectionState`, recursive `IServerSideGroupSelectionState`, or `Vec<RowId>`) back to a DataFusion `DataFrame` via `filter_by_row_ids` and `filter_by_selection` |
 | **Sorting** | Multi-column sorting, configurable null ordering, and `ag-Grid-AutoColumn` mapping when grouping |
 | **Column Filters** | Schema-aware `text` (case-insensitive or sensitive, `LIKE` escaping, `blank`/`notBlank`), `number` & `bigint`, `date` (`Date32`/`Date64`/`Timestamp`/`Utf8`), `boolean`, `set` (including `null` buckets + `distinct_values` helper), `multi`, and combined (`AND`/`OR`) filters |
+| **Advanced Filter & Date Presets** | Full recursive `AdvancedFilterModel` (`enableAdvancedFilter: true` — `join`, `text`, `object`, `number`, `bigint`, `date`, `dateTime`, `boolean`, `set` `isAnyOf`/`isNoneOf`) plus all 22 AG Grid relative date presets (`today`, `last7Days`, `thisQuarter`, `yearToDate`, `last6Months`, etc.) |
 | **Row Grouping & Aggregations** | Multi-level `rowGroupCols` + `groupKeys` drill-down with `sum`, `avg`, `min`, `max`, `count`, `first`, and `last` |
+| **Server-Side Pivoting** | `pivotMode` + single/multi-column `pivotCols` with dynamic `pivotResultFields` discovery, sorting by generated pivot columns, configurable separator (`Options::with_pivot_separator`), and cardinality guard (`Options::with_max_pivot_columns`) |
+| **Grand Total Row** | `grandTotalData` / `needsGrandTotal` computation across both grouped and pivoted queries (`GetRowsRequest::with_needs_grand_total`, `Options::with_grand_total`) |
 | **Infinite Row Model** | AG Grid Community compatibility via `GetRowsResponse::into_infinite_rows()` |
-| **Plan Inspection** | Inspect generated DataFusion logical plans via `plan_get_rows` |
+| **Plan Inspection** | Inspect exact DataFusion logical plans (including expanded pivot queries) via `plan_get_rows` and `PlannedQuery::rows_df` / `PlannedQuery::execute` |
 
 ## Installation
 
@@ -63,6 +68,28 @@ async fn main() -> ag_grid_datafusion::Result<()> {
     // let infinite = response.into_infinite_rows();
     Ok(())
 }
+```
+
+### Deterministic Pagination & `getRowId`
+
+Configure a unique key column (or composite key) and an optional synthetic `row_id_field` via `Options` to guarantee deterministic tie-breaker sorting across partitions and emit collision-free row IDs for AG Grid's `getRowId`:
+
+```rust,ignore
+use ag_grid_datafusion::{Options, get_rows_with_options};
+
+let options = Options::new()
+    .with_id_column("id") // or .with_unique_key(["tenant_id", "order_id"])
+    .with_row_id_field("__row_id");
+
+let response = get_rows_with_options(df, &request, &options).await?;
+```
+
+Then in AG Grid:
+
+```js
+const gridOptions = {
+  getRowId: (params) => params.data.__row_id,
+};
 ```
 
 ### Axum Integration

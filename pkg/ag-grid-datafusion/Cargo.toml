@@ -1,6 +1,6 @@
 [package]
 name = "ag-grid-datafusion"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 description = "Serve AG Grid SSRM requests using DataFusion"
 documentation = "https://docs.rs/ag-grid-datafusion"
@@ -21,10 +21,14 @@ sql = ["datafusion/sql"]
 arrow-array.workspace = true
 arrow-json.workspace = true
 arrow-schema.workspace = true
+chrono.workspace = true
 datafusion.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

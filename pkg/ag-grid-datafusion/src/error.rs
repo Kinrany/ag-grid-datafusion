@@ -6,6 +6,7 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors returned while validating, planning, or executing an AG Grid SSRM request.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum Error {
     /// Underlying Apache DataFusion error.
@@ -56,6 +57,27 @@ pub enum Error {
         /// Requested exclusive end row index.
         end_row: Option<usize>,
     },
+
+    /// Options or request configuration is invalid.
+    #[error("invalid configuration: {0}")]
+    InvalidConfiguration(String),
+
+    /// Pivoting would generate more secondary columns than `Options::max_pivot_columns`.
+    #[error("pivot generated {count} columns, exceeding max_pivot_columns limit of {max}")]
+    TooManyPivotColumns {
+        /// Number of secondary pivot columns that would be generated.
+        count: usize,
+        /// Configured maximum allowed secondary pivot columns.
+        max: usize,
+    },
+
+    /// A row ID string failed to parse or did not match the expected key schema/arity.
+    #[error("invalid row ID: {0}")]
+    InvalidRowId(String),
+
+    /// A row selection state or row ID variant cannot be resolved against the dataset.
+    #[error("invalid selection: {0}")]
+    InvalidSelection(String),
 
     /// An AG Grid feature was requested that is not yet implemented.
     #[error("unsupported feature: {0}")]

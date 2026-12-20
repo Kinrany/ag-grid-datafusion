@@ -1,26 +1,66 @@
-//! Schema-aware compiler from AG Grid [`ColumnFilter`] models to DataFusion [`Expr`]s.
+//! Schema-aware compiler from AG Grid [`FilterModel`] models to DataFusion [`Expr`]s.
 
 use std::collections::HashMap;
 
 use arrow_schema::DataType;
+use chrono::{Datelike, Days, Months, NaiveDate, Utc};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::functions::string::expr_fn::{btrim, lower};
 use datafusion::prelude::{Expr, cast, lit};
 
 use crate::error::{Error, Result};
 use crate::types::{
-    BigIntFilterModel, BooleanFilterModel, BooleanFilterOp, ColumnFilter, CombinedColumnFilter,
-    DateFilterModel, DateFilterOp, GroupKey, LogicalOperator, MultiColumnFilter, NumberFilterModel,
-    NumberFilterOp, SetColumnFilter, SimpleColumnFilter, TextFilterModel, TextFilterOp,
+    AdvancedFilterNode, BigIntFilterModel, BooleanFilterModel, BooleanFilterOp, ColumnFilter,
+    CombinedColumnFilter, DateFilterModel, DateFilterOp, FilterModelRepr, GroupKey,
+    LogicalOperator, MultiColumnFilter, NumberFilterModel, NumberFilterOp, SetAdvancedFilter,
+    SetAdvancedFilterOp, SetColumnFilter, SimpleColumnFilter, TextFilterModel, TextFilterOp,
 };
 
-/// Compiles all entries in AG Grid's `filterModel` into a single combined `AND` [`Expr`].
+/// Context shared across filter compilation calls.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilterCompileContext {
+    pub(crate) case_insensitive_text: bool,
+    pub(crate) today: Option<(i32, u32, u32)>,
+    pub(crate) week_start_monday: bool,
+}
+
+impl FilterCompileContext {
+    /// Resolves the reference "today" date, validating any explicitly configured `(y, m, d)` tuple.
+    fn resolve_today(self) -> Result<NaiveDate> {
+        match self.today {
+            Some((year, month, day)) => {
+                NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
+                    Error::InvalidConfiguration(format!(
+                        "invalid reference date: {year:04}-{month:02}-{day:02}"
+                    ))
+                })
+            }
+            None => Ok(Utc::now().date_naive()),
+        }
+    }
+}
+
+/// Compiles AG Grid's `filterModel` (either column-keyed or Advanced Filter) into a single [`Expr`].
 ///
-/// Returns `Ok(None)` when `filter_model` is empty or contains only no-op filters.
+/// Returns `Ok(None)` when the filter model is empty or contains only no-op filters.
 pub(crate) fn compile_filter_model(
+    filter_model: &FilterModelRepr,
+    schema: &DFSchema,
+    ctx: FilterCompileContext,
+    col_id_map: &HashMap<&str, &str>,
+) -> Result<Option<Expr>> {
+    match filter_model {
+        FilterModelRepr::Columns(columns) => {
+            compile_column_filter_map(columns, schema, ctx, col_id_map)
+        }
+        FilterModelRepr::Advanced(node) => compile_advanced_filter(node, schema, ctx, col_id_map),
+    }
+}
+
+fn compile_column_filter_map(
     filter_model: &HashMap<String, ColumnFilter>,
     schema: &DFSchema,
-    case_insensitive_text: bool,
+    ctx: FilterCompileContext,
     col_id_map: &HashMap<&str, &str>,
 ) -> Result<Option<Expr>> {
     // Sort keys for deterministic logical plans.
@@ -31,14 +71,104 @@ pub(crate) fn compile_filter_model(
     for col_id in col_ids {
         let filter = &filter_model[col_id];
         let resolved_col = resolve_col_name(col_id, schema, col_id_map);
-        if let Some(expr) =
-            compile_column_filter(resolved_col, filter, schema, case_insensitive_text)?
-        {
+        if let Some(expr) = compile_column_filter(resolved_col, filter, schema, ctx)? {
             exprs.push(expr);
         }
     }
 
     Ok(exprs.into_iter().reduce(Expr::and))
+}
+
+fn compile_advanced_filter(
+    node: &AdvancedFilterNode,
+    schema: &DFSchema,
+    ctx: FilterCompileContext,
+    col_id_map: &HashMap<&str, &str>,
+) -> Result<Option<Expr>> {
+    match node {
+        AdvancedFilterNode::Join(join) => {
+            let mut compiled = Vec::with_capacity(join.conditions.len());
+            for child in &join.conditions {
+                if let Some(expr) = compile_advanced_filter(child, schema, ctx, col_id_map)? {
+                    compiled.push(expr);
+                }
+            }
+            let combined = match join.join_type {
+                LogicalOperator::And => compiled.into_iter().reduce(Expr::and),
+                LogicalOperator::Or => compiled.into_iter().reduce(Expr::or),
+            };
+            Ok(combined)
+        }
+        AdvancedFilterNode::Text(f) | AdvancedFilterNode::Object(f) => {
+            let resolved_col = resolve_col_name(&f.col_id, schema, col_id_map);
+            let data_type = lookup_column_type(schema, resolved_col)?;
+            let col_expr = unqualified_col(resolved_col);
+            let model = TextFilterModel {
+                filter_op: f.filter_op,
+                filter: f.filter.clone(),
+                filter_to: None,
+            };
+            compile_text_filter(
+                resolved_col,
+                &col_expr,
+                data_type,
+                &model,
+                ctx.case_insensitive_text,
+            )
+        }
+        AdvancedFilterNode::Number(f) => {
+            let resolved_col = resolve_col_name(&f.col_id, schema, col_id_map);
+            let data_type = lookup_column_type(schema, resolved_col)?;
+            let col_expr = unqualified_col(resolved_col);
+            let model = NumberFilterModel {
+                filter_op: f.filter_op,
+                filter: f.filter,
+                filter_to: None,
+            };
+            compile_number_filter(resolved_col, &col_expr, data_type, &model)
+        }
+        AdvancedFilterNode::BigInt(f) => {
+            let resolved_col = resolve_col_name(&f.col_id, schema, col_id_map);
+            let data_type = lookup_column_type(schema, resolved_col)?;
+            let col_expr = unqualified_col(resolved_col);
+            let model = BigIntFilterModel {
+                filter_op: f.filter_op,
+                filter: f.filter,
+                filter_to: None,
+            };
+            compile_bigint_filter(resolved_col, &col_expr, data_type, &model)
+        }
+        AdvancedFilterNode::Date(f)
+        | AdvancedFilterNode::DateString(f)
+        | AdvancedFilterNode::DateTime(f)
+        | AdvancedFilterNode::DateTimeString(f) => {
+            let resolved_col = resolve_col_name(&f.col_id, schema, col_id_map);
+            let data_type = lookup_column_type(schema, resolved_col)?;
+            let col_expr = unqualified_col(resolved_col);
+            let model = DateFilterModel {
+                filter_op: f.filter_op,
+                date_from: f.filter.clone(),
+                date_to: f.date_to.clone(),
+            };
+            compile_date_filter(resolved_col, &col_expr, data_type, &model, ctx)
+        }
+        AdvancedFilterNode::Boolean(f) => {
+            let resolved_col = resolve_col_name(&f.col_id, schema, col_id_map);
+            let data_type = lookup_column_type(schema, resolved_col)?;
+            let col_expr = unqualified_col(resolved_col);
+            let model = BooleanFilterModel {
+                filter_op: Some(f.filter_op),
+                filter: None,
+            };
+            compile_boolean_filter(resolved_col, &col_expr, data_type, &model)
+        }
+        AdvancedFilterNode::Set(f) => {
+            let resolved_col = resolve_col_name(&f.col_id, schema, col_id_map);
+            let data_type = lookup_column_type(schema, resolved_col)?;
+            let col_expr = unqualified_col(resolved_col);
+            compile_advanced_set_filter(resolved_col, &col_expr, data_type, f).map(Some)
+        }
+    }
 }
 
 /// Resolves an AG Grid `colId` to a schema column name using `col_id_map` if not directly present.
@@ -59,27 +189,21 @@ pub(crate) fn compile_column_filter(
     col_id: &str,
     filter: &ColumnFilter,
     schema: &DFSchema,
-    case_insensitive_text: bool,
+    ctx: FilterCompileContext,
 ) -> Result<Option<Expr>> {
     let data_type = lookup_column_type(schema, col_id)?;
     let col_expr = unqualified_col(col_id);
 
     match filter {
-        ColumnFilter::Combined(combined) => compile_combined_filter(
-            col_id,
-            &col_expr,
-            data_type,
-            combined,
-            case_insensitive_text,
-        ),
-        ColumnFilter::Multi(multi) => {
-            compile_multi_filter(col_id, multi, schema, case_insensitive_text)
+        ColumnFilter::Combined(combined) => {
+            compile_combined_filter(col_id, &col_expr, data_type, combined, ctx)
         }
+        ColumnFilter::Multi(multi) => compile_multi_filter(col_id, multi, schema, ctx),
         ColumnFilter::Set(set_filter) => {
             compile_set_filter(col_id, &col_expr, data_type, set_filter).map(Some)
         }
         ColumnFilter::Simple(simple) => {
-            compile_simple_filter(col_id, &col_expr, data_type, simple, case_insensitive_text)
+            compile_simple_filter(col_id, &col_expr, data_type, simple, ctx)
         }
     }
 }
@@ -148,13 +272,11 @@ fn compile_combined_filter(
     col_expr: &Expr,
     data_type: &DataType,
     combined: &CombinedColumnFilter,
-    case_insensitive_text: bool,
+    ctx: FilterCompileContext,
 ) -> Result<Option<Expr>> {
     let mut compiled = Vec::with_capacity(combined.conditions.len());
     for cond in &combined.conditions {
-        if let Some(expr) =
-            compile_simple_filter(col_id, col_expr, data_type, cond, case_insensitive_text)?
-        {
+        if let Some(expr) = compile_simple_filter(col_id, col_expr, data_type, cond, ctx)? {
             compiled.push(expr);
         }
     }
@@ -170,7 +292,7 @@ fn compile_multi_filter(
     col_id: &str,
     multi: &MultiColumnFilter,
     schema: &DFSchema,
-    case_insensitive_text: bool,
+    ctx: FilterCompileContext,
 ) -> Result<Option<Expr>> {
     let Some(models) = &multi.filter_models else {
         return Ok(None);
@@ -178,27 +300,28 @@ fn compile_multi_filter(
 
     let mut exprs = Vec::new();
     for child in models.iter().flatten() {
-        if let Some(expr) = compile_column_filter(col_id, child, schema, case_insensitive_text)? {
+        if let Some(expr) = compile_column_filter(col_id, child, schema, ctx)? {
             exprs.push(expr);
         }
     }
     Ok(exprs.into_iter().reduce(Expr::and))
 }
 
-fn compile_set_filter(
+fn compile_set_values(
     col_id: &str,
     col_expr: &Expr,
     data_type: &DataType,
-    set_filter: &SetColumnFilter,
+    values: &[Option<String>],
+    negated: bool,
 ) -> Result<Expr> {
-    if set_filter.values.is_empty() {
-        return Ok(lit(false));
+    if values.is_empty() {
+        return Ok(lit(negated));
     }
 
     let mut include_null = false;
-    let mut value_exprs = Vec::with_capacity(set_filter.values.len());
+    let mut value_exprs = Vec::with_capacity(values.len());
 
-    for item in &set_filter.values {
+    for item in values {
         match item {
             None => include_null = true,
             Some(s) if s.is_empty() && !is_string_type(data_type) => {
@@ -211,18 +334,56 @@ fn compile_set_filter(
         }
     }
 
-    let in_expr = if value_exprs.is_empty() {
-        None
-    } else {
-        Some(col_expr.clone().in_list(value_exprs, false))
-    };
+    if !negated {
+        let in_expr = if value_exprs.is_empty() {
+            None
+        } else {
+            Some(col_expr.clone().in_list(value_exprs, false))
+        };
 
-    match (in_expr, include_null) {
-        (Some(expr), true) => Ok(expr.or(col_expr.clone().is_null())),
-        (Some(expr), false) => Ok(expr),
-        (None, true) => Ok(col_expr.clone().is_null()),
-        (None, false) => Ok(lit(false)),
+        match (in_expr, include_null) {
+            (Some(expr), true) => Ok(expr.or(col_expr.clone().is_null())),
+            (Some(expr), false) => Ok(expr),
+            (None, true) => Ok(col_expr.clone().is_null()),
+            (None, false) => Ok(lit(false)),
+        }
+    } else {
+        // Exact boolean negation treating NULL as a distinct bucket:
+        // - values = ["USA"]       -> col NOT IN ('USA') OR col IS NULL
+        // - values = ["USA", null] -> col NOT IN ('USA') AND col IS NOT NULL
+        // - values = [null]        -> col IS NOT NULL
+        let not_in_expr = if value_exprs.is_empty() {
+            None
+        } else {
+            Some(col_expr.clone().in_list(value_exprs, true))
+        };
+
+        match (not_in_expr, include_null) {
+            (Some(expr), true) => Ok(expr.and(col_expr.clone().is_not_null())),
+            (Some(expr), false) => Ok(expr.or(col_expr.clone().is_null())),
+            (None, true) => Ok(col_expr.clone().is_not_null()),
+            (None, false) => Ok(lit(true)),
+        }
     }
+}
+
+fn compile_set_filter(
+    col_id: &str,
+    col_expr: &Expr,
+    data_type: &DataType,
+    set_filter: &SetColumnFilter,
+) -> Result<Expr> {
+    compile_set_values(col_id, col_expr, data_type, &set_filter.values, false)
+}
+
+fn compile_advanced_set_filter(
+    col_id: &str,
+    col_expr: &Expr,
+    data_type: &DataType,
+    set_filter: &SetAdvancedFilter,
+) -> Result<Expr> {
+    let negated = matches!(set_filter.filter_op, SetAdvancedFilterOp::IsNoneOf);
+    compile_set_values(col_id, col_expr, data_type, &set_filter.values, negated)
 }
 
 fn compile_simple_filter(
@@ -230,19 +391,25 @@ fn compile_simple_filter(
     col_expr: &Expr,
     data_type: &DataType,
     simple: &SimpleColumnFilter,
-    case_insensitive_text: bool,
+    ctx: FilterCompileContext,
 ) -> Result<Option<Expr>> {
     match simple {
-        SimpleColumnFilter::Text(model) => {
-            compile_text_filter(col_id, col_expr, data_type, model, case_insensitive_text)
-        }
+        SimpleColumnFilter::Text(model) => compile_text_filter(
+            col_id,
+            col_expr,
+            data_type,
+            model,
+            ctx.case_insensitive_text,
+        ),
         SimpleColumnFilter::Number(model) => {
             compile_number_filter(col_id, col_expr, data_type, model)
         }
         SimpleColumnFilter::BigInt(model) => {
             compile_bigint_filter(col_id, col_expr, data_type, model)
         }
-        SimpleColumnFilter::Date(model) => compile_date_filter(col_id, col_expr, data_type, model),
+        SimpleColumnFilter::Date(model) => {
+            compile_date_filter(col_id, col_expr, data_type, model, ctx)
+        }
         SimpleColumnFilter::Boolean(model) => {
             compile_boolean_filter(col_id, col_expr, data_type, model)
         }
@@ -454,11 +621,18 @@ fn compile_date_filter(
     col_expr: &Expr,
     data_type: &DataType,
     model: &DateFilterModel,
+    ctx: FilterCompileContext,
 ) -> Result<Option<Expr>> {
     match model.filter_op {
         DateFilterOp::Blank => return Ok(Some(blank_expr(col_expr, data_type))),
         DateFilterOp::NotBlank => return Ok(Some(not_blank_expr(col_expr, data_type))),
         DateFilterOp::Empty => return Ok(None),
+        op if is_date_preset(op) => {
+            let today = ctx.resolve_today()?;
+            let (from_date, to_date) = resolve_date_preset_range(op, today, ctx.week_start_monday)?;
+            return compile_half_open_date_range(col_id, col_expr, data_type, from_date, to_date)
+                .map(Some);
+        }
         _ => {}
     }
 
@@ -529,10 +703,183 @@ fn compile_date_filter(
                 date_comparison_operands(col_id, col_expr, data_type, date_from)?;
             lhs.gt_eq(from_expr)
         }
-        DateFilterOp::Blank | DateFilterOp::NotBlank | DateFilterOp::Empty => unreachable!(),
+        _ => unreachable!(),
     };
 
     Ok(Some(expr))
+}
+
+fn is_date_preset(op: DateFilterOp) -> bool {
+    matches!(
+        op,
+        DateFilterOp::Today
+            | DateFilterOp::Yesterday
+            | DateFilterOp::Tomorrow
+            | DateFilterOp::ThisWeek
+            | DateFilterOp::LastWeek
+            | DateFilterOp::NextWeek
+            | DateFilterOp::ThisMonth
+            | DateFilterOp::LastMonth
+            | DateFilterOp::NextMonth
+            | DateFilterOp::ThisQuarter
+            | DateFilterOp::LastQuarter
+            | DateFilterOp::NextQuarter
+            | DateFilterOp::ThisYear
+            | DateFilterOp::LastYear
+            | DateFilterOp::NextYear
+            | DateFilterOp::YearToDate
+            | DateFilterOp::Last7Days
+            | DateFilterOp::Last30Days
+            | DateFilterOp::Last90Days
+            | DateFilterOp::Last6Months
+            | DateFilterOp::Last12Months
+            | DateFilterOp::Last24Months
+    )
+}
+
+/// Resolves an AG Grid built-in date preset into a half-open `[from, to)` date interval.
+fn resolve_date_preset_range(
+    op: DateFilterOp,
+    today: NaiveDate,
+    week_start_monday: bool,
+) -> Result<(NaiveDate, NaiveDate)> {
+    let overflow = || Error::InvalidConfiguration("date preset calculation overflowed".to_owned());
+
+    let add_days = |d: NaiveDate, n: u64| d.checked_add_days(Days::new(n)).ok_or_else(overflow);
+    let sub_days = |d: NaiveDate, n: u64| d.checked_sub_days(Days::new(n)).ok_or_else(overflow);
+    let add_months =
+        |d: NaiveDate, n: u32| d.checked_add_months(Months::new(n)).ok_or_else(overflow);
+    let sub_months =
+        |d: NaiveDate, n: u32| d.checked_sub_months(Months::new(n)).ok_or_else(overflow);
+
+    let tomorrow = add_days(today, 1)?;
+
+    match op {
+        DateFilterOp::Today => Ok((today, tomorrow)),
+        DateFilterOp::Yesterday => Ok((sub_days(today, 1)?, today)),
+        DateFilterOp::Tomorrow => Ok((tomorrow, add_days(today, 2)?)),
+        DateFilterOp::ThisWeek | DateFilterOp::LastWeek | DateFilterOp::NextWeek => {
+            let offset = if week_start_monday {
+                today.weekday().num_days_from_monday()
+            } else {
+                today.weekday().num_days_from_sunday()
+            };
+            let this_week_start = sub_days(today, u64::from(offset))?;
+            match op {
+                DateFilterOp::ThisWeek => Ok((this_week_start, add_days(this_week_start, 7)?)),
+                DateFilterOp::LastWeek => Ok((sub_days(this_week_start, 7)?, this_week_start)),
+                DateFilterOp::NextWeek => {
+                    let next_week_start = add_days(this_week_start, 7)?;
+                    Ok((next_week_start, add_days(next_week_start, 7)?))
+                }
+                _ => unreachable!(),
+            }
+        }
+        DateFilterOp::ThisMonth | DateFilterOp::LastMonth | DateFilterOp::NextMonth => {
+            let this_month_start =
+                NaiveDate::from_ymd_opt(today.year(), today.month(), 1).ok_or_else(overflow)?;
+            match op {
+                DateFilterOp::ThisMonth => Ok((this_month_start, add_months(this_month_start, 1)?)),
+                DateFilterOp::LastMonth => Ok((sub_months(this_month_start, 1)?, this_month_start)),
+                DateFilterOp::NextMonth => {
+                    let next_month_start = add_months(this_month_start, 1)?;
+                    Ok((next_month_start, add_months(next_month_start, 1)?))
+                }
+                _ => unreachable!(),
+            }
+        }
+        DateFilterOp::ThisQuarter | DateFilterOp::LastQuarter | DateFilterOp::NextQuarter => {
+            let quarter_start_month = ((today.month() - 1) / 3) * 3 + 1;
+            let this_quarter_start = NaiveDate::from_ymd_opt(today.year(), quarter_start_month, 1)
+                .ok_or_else(overflow)?;
+            match op {
+                DateFilterOp::ThisQuarter => {
+                    Ok((this_quarter_start, add_months(this_quarter_start, 3)?))
+                }
+                DateFilterOp::LastQuarter => {
+                    Ok((sub_months(this_quarter_start, 3)?, this_quarter_start))
+                }
+                DateFilterOp::NextQuarter => {
+                    let next_quarter_start = add_months(this_quarter_start, 3)?;
+                    Ok((next_quarter_start, add_months(next_quarter_start, 3)?))
+                }
+                _ => unreachable!(),
+            }
+        }
+        DateFilterOp::ThisYear | DateFilterOp::LastYear | DateFilterOp::NextYear => {
+            let this_year_start =
+                NaiveDate::from_ymd_opt(today.year(), 1, 1).ok_or_else(overflow)?;
+            let next_year_start =
+                NaiveDate::from_ymd_opt(today.year() + 1, 1, 1).ok_or_else(overflow)?;
+            match op {
+                DateFilterOp::ThisYear => Ok((this_year_start, next_year_start)),
+                DateFilterOp::LastYear => {
+                    let last_year_start =
+                        NaiveDate::from_ymd_opt(today.year() - 1, 1, 1).ok_or_else(overflow)?;
+                    Ok((last_year_start, this_year_start))
+                }
+                DateFilterOp::NextYear => {
+                    let year_after_next =
+                        NaiveDate::from_ymd_opt(today.year() + 2, 1, 1).ok_or_else(overflow)?;
+                    Ok((next_year_start, year_after_next))
+                }
+                _ => unreachable!(),
+            }
+        }
+        DateFilterOp::YearToDate => {
+            let this_year_start =
+                NaiveDate::from_ymd_opt(today.year(), 1, 1).ok_or_else(overflow)?;
+            Ok((this_year_start, tomorrow))
+        }
+        DateFilterOp::Last7Days => Ok((sub_days(today, 7)?, tomorrow)),
+        DateFilterOp::Last30Days => Ok((sub_days(today, 30)?, tomorrow)),
+        DateFilterOp::Last90Days => Ok((sub_days(today, 90)?, tomorrow)),
+        DateFilterOp::Last6Months => Ok((sub_months(today, 6)?, tomorrow)),
+        DateFilterOp::Last12Months => Ok((sub_months(today, 12)?, tomorrow)),
+        DateFilterOp::Last24Months => Ok((sub_months(today, 24)?, tomorrow)),
+        _ => unreachable!(),
+    }
+}
+
+/// Compiles a half-open `[from_date, to_date)` predicate against Date, Timestamp, or Utf8 columns.
+fn compile_half_open_date_range(
+    col_id: &str,
+    col_expr: &Expr,
+    data_type: &DataType,
+    from_date: NaiveDate,
+    to_date: NaiveDate,
+) -> Result<Expr> {
+    let from_str = from_date.format("%Y-%m-%d").to_string();
+    let to_str = to_date.format("%Y-%m-%d").to_string();
+
+    match data_type {
+        DataType::Date32 | DataType::Date64 => {
+            let from_lit = cast(lit(from_str), data_type.clone());
+            let to_lit = cast(lit(to_str), data_type.clone());
+            Ok(col_expr
+                .clone()
+                .gt_eq(from_lit)
+                .and(col_expr.clone().lt(to_lit)))
+        }
+        DataType::Timestamp(_, _) => {
+            let from_lit = cast(lit(format!("{from_str}T00:00:00")), data_type.clone());
+            let to_lit = cast(lit(format!("{to_str}T00:00:00")), data_type.clone());
+            Ok(col_expr
+                .clone()
+                .gt_eq(from_lit)
+                .and(col_expr.clone().lt(to_lit)))
+        }
+        dt if is_string_type(dt) => {
+            let col_date = cast(col_expr.clone(), DataType::Date32);
+            let from_lit = cast(lit(from_str), DataType::Date32);
+            let to_lit = cast(lit(to_str), DataType::Date32);
+            Ok(col_date.clone().gt_eq(from_lit).and(col_date.lt(to_lit)))
+        }
+        other => Err(Error::UnsupportedFilter {
+            col_id: col_id.to_owned(),
+            message: format!("date filter is not supported on column type {other:?}"),
+        }),
+    }
 }
 
 fn compile_boolean_filter(

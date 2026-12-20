@@ -1,6 +1,6 @@
 import initWasm, { WasmGridEngine } from "./pkg/ag_grid_datafusion_demo.js";
 
-const AG_GRID_VERSION = "33.2.4";
+const AG_GRID_VERSION = "37.0.0";
 const COMMUNITY_CDN = `https://cdn.jsdelivr.net/npm/ag-grid-community@${AG_GRID_VERSION}/dist/ag-grid-community.min.js`;
 const ENTERPRISE_CDN = `https://cdn.jsdelivr.net/npm/ag-grid-enterprise@${AG_GRID_VERSION}/dist/ag-grid-enterprise.min.js`;
 
@@ -12,6 +12,8 @@ const els = {
   toggleInspectorBtn: document.getElementById("toggle-inspector-btn"),
   workspace: document.getElementById("workspace"),
   enterpriseBanner: document.getElementById("enterprise-banner"),
+  pivotToggleBtn: document.getElementById("pivot-toggle-btn"),
+  advancedFilterBtn: document.getElementById("advanced-filter-btn"),
   statusBadge: document.getElementById("status-badge"),
   statusText: document.getElementById("status-text"),
   metricMode: document.getElementById("metric-mode"),
@@ -20,6 +22,7 @@ const els = {
   metricTotal: document.getElementById("metric-total"),
   inspectorLatency: document.getElementById("inspector-latency"),
   inspectorGrouping: document.getElementById("inspector-grouping"),
+  planModeToggle: document.getElementById("plan-mode-toggle"),
   planRange: document.getElementById("plan-range"),
   inspectorPlan: document.getElementById("inspector-plan"),
   inspectorRequest: document.getElementById("inspector-request"),
@@ -29,6 +32,11 @@ const els = {
 const state = {
   mode: "community", // "community" | "enterprise"
   rowCount: Number(els.rowCountSelect.value) || 50000,
+  pivotEnabled: false,
+  advancedFilterEnabled: false,
+  planMode: "optimized", // "optimized" | "unoptimized"
+  lastLogicalPlan: "",
+  lastOptimizedPlan: "",
   engine: null,
   gridApi: null,
   loadedScripts: new Set(),
@@ -79,8 +87,16 @@ async function ensureAgGridLoaded(mode) {
   return globalThis.agGrid;
 }
 
+function renderPlan() {
+  const text =
+    state.planMode === "optimized"
+      ? state.lastOptimizedPlan || state.lastLogicalPlan
+      : state.lastLogicalPlan || state.lastOptimizedPlan;
+  els.inspectorPlan.textContent = text || "Waiting for first query…";
+}
+
 function updateInspector(requestObj, result) {
-  const { response, logicalPlan, executionMs, isGrouping } = result;
+  const { response, logicalPlan, optimizedPlan, executionMs, isGrouping } = result;
   const start = requestObj.startRow ?? 0;
   const returned = response.rowData?.length ?? 0;
   const end = start + returned;
@@ -97,15 +113,27 @@ function updateInspector(requestObj, result) {
   els.metricTotal.textContent = total != null ? fmtInt.format(total) : "—";
 
   els.inspectorLatency.textContent = latencyStr;
-  els.inspectorGrouping.textContent = isGrouping ? "Grouped" : "Leaf";
+  els.inspectorGrouping.textContent = response.pivotResultFields
+    ? "Pivoted"
+    : isGrouping
+      ? "Grouped"
+      : "Leaf";
   els.planRange.textContent = rangeStr;
 
-  els.inspectorPlan.textContent = logicalPlan;
+  state.lastLogicalPlan = logicalPlan || "";
+  state.lastOptimizedPlan = optimizedPlan || logicalPlan || "";
+  renderPlan();
   els.inspectorRequest.textContent = JSON.stringify(requestObj, null, 2);
 
   const preview = {
     rowCount: response.rowCount,
     returnedRows: returned,
+    ...(response.pivotResultFields !== undefined
+      ? { pivotResultFields: response.pivotResultFields }
+      : {}),
+    ...(response.grandTotalData !== undefined
+      ? { grandTotalData: response.grandTotalData }
+      : {}),
     rowDataPreview: (response.rowData || []).slice(0, 5),
   };
   els.inspectorResponse.textContent = JSON.stringify(preview, null, 2);
@@ -155,6 +183,7 @@ function buildColumnDefs(isEnterprise) {
       headerName: "Region",
       minWidth: 140,
       enableRowGroup: isEnterprise,
+      enablePivot: isEnterprise,
       rowGroup: isEnterprise,
       hide: isEnterprise,
       filter: isEnterprise ? "agSetColumnFilter" : "agTextColumnFilter",
@@ -165,6 +194,7 @@ function buildColumnDefs(isEnterprise) {
       headerName: "Country",
       minWidth: 150,
       enableRowGroup: isEnterprise,
+      enablePivot: isEnterprise,
       rowGroup: isEnterprise,
       hide: isEnterprise,
       filter: isEnterprise ? "agSetColumnFilter" : "agTextColumnFilter",
@@ -175,8 +205,19 @@ function buildColumnDefs(isEnterprise) {
       headerName: "Category",
       minWidth: 145,
       enableRowGroup: isEnterprise,
+      enablePivot: isEnterprise,
+      pivot: isEnterprise && state.pivotEnabled,
       filter: isEnterprise ? "agSetColumnFilter" : "agTextColumnFilter",
       filterParams: isEnterprise ? makeSetFilterParams("category") : undefined,
+    },
+    {
+      field: "product_name",
+      headerName: "Product",
+      minWidth: 175,
+      enableRowGroup: isEnterprise,
+      enablePivot: isEnterprise,
+      filter: isEnterprise ? "agSetColumnFilter" : "agTextColumnFilter",
+      filterParams: isEnterprise ? makeSetFilterParams("product_name") : undefined,
     },
     {
       field: "customer",
@@ -230,6 +271,7 @@ function buildColumnDefs(isEnterprise) {
       field: "enterprise",
       headerName: "Enterprise",
       minWidth: 110,
+      enablePivot: isEnterprise,
       filter: isEnterprise ? "agSetColumnFilter" : "agTextColumnFilter",
       filterParams: isEnterprise ? makeSetFilterParams("enterprise") : undefined,
       valueFormatter: (p) => (p.value == null ? "" : p.value ? "Yes" : "No"),
@@ -239,15 +281,7 @@ function buildColumnDefs(isEnterprise) {
 
 function buildTheme(agGrid) {
   if (agGrid.themeQuartz && agGrid.colorSchemeDarkBlue) {
-    return agGrid.themeQuartz.withPart(agGrid.colorSchemeDarkBlue).withParams({
-      backgroundColor: "#0e1420",
-      headerBackgroundColor: "#141d2e",
-      oddRowBackgroundColor: "#111827",
-      borderColor: "#243045",
-      accentColor: "#38bdf8",
-      fontFamily: "var(--font-sans)",
-      fontSize: 13,
-    });
+    return agGrid.themeQuartz.withPart(agGrid.colorSchemeDarkBlue);
   }
   return undefined;
 }
@@ -284,16 +318,30 @@ async function mountGrid() {
       filter: true,
       floatingFilter: true,
     },
+    getRowId: (params) => params.data.__row_id,
+    rowSelection: {
+      mode: "multiRow",
+      checkboxes: false,
+      headerCheckbox: false,
+      enableClickSelection: true,
+    },
     cacheBlockSize: 100,
     maxBlocksInCache: 20,
     animateRows: false,
   };
 
   if (isEnterprise) {
+    els.pivotToggleBtn.classList.toggle("active", state.pivotEnabled);
+    els.advancedFilterBtn.classList.toggle("active", state.advancedFilterEnabled);
+
     const gridOptions = {
       ...commonOptions,
       rowModelType: "serverSide",
       rowGroupPanelShow: "always",
+      pivotPanelShow: "onlyWhenPivoting",
+      pivotMode: state.pivotEnabled,
+      grandTotalRow: "pinnedBottom",
+      enableAdvancedFilter: state.advancedFilterEnabled,
       autoGroupColumnDef: {
         headerName: "Group",
         minWidth: 230,
@@ -306,11 +354,22 @@ async function mountGrid() {
       serverSideDatasource: {
         getRows: async (params) => {
           try {
-            const result = await executeQuery(params.request);
-            params.success({
+            const requestObj = {
+              ...params.request,
+              needsGrandTotal: Boolean(params.needsGrandTotal),
+            };
+            const result = await executeQuery(requestObj);
+            const successParams = {
               rowData: result.response.rowData,
               rowCount: result.response.rowCount,
-            });
+            };
+            if (result.response.pivotResultFields !== undefined) {
+              successParams.pivotResultFields = result.response.pivotResultFields;
+            }
+            if (result.response.grandTotalData !== undefined) {
+              successParams.grandTotalData = result.response.grandTotalData;
+            }
+            params.success(successParams);
           } catch (err) {
             console.error("SSRM getRows error:", err);
             setStatus("error", String(err));
@@ -352,12 +411,15 @@ async function mountGrid() {
 
   setStatus(
     "ready",
-    `Ready · ${fmtInt.format(state.engine.row_count)} Arrow rows loaded in browser memory`
+    `Ready · ${fmtInt.format(state.engine.row_count)} orders joined across 4 Arrow tables (orders ⋈ customers ⋈ products ⋈ regions)`
   );
 }
 
 async function buildDataset(rowCount) {
-  setStatus("loading", `Generating ${fmtInt.format(rowCount)} Arrow rows in WASM…`);
+  setStatus(
+    "loading",
+    `Generating ${fmtInt.format(rowCount)} orders across 4 normalized Arrow tables in WASM…`
+  );
   // Yield a frame so the loading state renders before synchronous dataset generation.
   await new Promise((r) => requestAnimationFrame(r));
 
@@ -374,7 +436,7 @@ async function buildDataset(rowCount) {
   await mountGrid();
   setStatus(
     "ready",
-    `Ready · ${fmtInt.format(state.rowCount)} Arrow rows generated in ${genMs.toFixed(0)} ms`
+    `Ready · ${fmtInt.format(state.rowCount)} orders (orders ⋈ customers ⋈ products ⋈ regions) generated in ${genMs.toFixed(0)} ms`
   );
 }
 
@@ -406,11 +468,32 @@ function wireEvents() {
     }
   });
 
+  els.pivotToggleBtn.addEventListener("click", () => {
+    if (!state.gridApi || state.mode !== "enterprise") return;
+    state.pivotEnabled = !state.pivotEnabled;
+    els.pivotToggleBtn.classList.toggle("active", state.pivotEnabled);
+    state.gridApi.setGridOption("pivotMode", state.pivotEnabled);
+    state.gridApi.applyColumnState({
+      state: [
+        { colId: "category", pivot: state.pivotEnabled },
+      ],
+    });
+  });
+
+  els.advancedFilterBtn.addEventListener("click", () => {
+    if (!state.gridApi || state.mode !== "enterprise") return;
+    state.advancedFilterEnabled = !state.advancedFilterEnabled;
+    els.advancedFilterBtn.classList.toggle("active", state.advancedFilterEnabled);
+    state.gridApi.setGridOption("enableAdvancedFilter", state.advancedFilterEnabled);
+  });
+
   els.resetBtn.addEventListener("click", () => {
     if (!state.gridApi) return;
     state.gridApi.setFilterModel(null);
     state.gridApi.applyColumnState({ defaultState: { sort: null } });
     if (state.mode === "enterprise") {
+      state.pivotEnabled = false;
+      state.advancedFilterEnabled = false;
       mountGrid().catch((err) => setStatus("error", String(err)));
     }
   });
@@ -418,6 +501,16 @@ function wireEvents() {
   els.toggleInspectorBtn.addEventListener("click", () => {
     const collapsed = els.workspace.classList.toggle("inspector-collapsed");
     els.toggleInspectorBtn.textContent = collapsed ? "Show Inspector" : "Hide Inspector";
+  });
+
+  els.planModeToggle.addEventListener("click", (e) => {
+    const btn = e.target.closest(".plan-toggle-btn");
+    if (!btn || btn.dataset.planMode === state.planMode) return;
+    state.planMode = btn.dataset.planMode;
+    for (const b of els.planModeToggle.querySelectorAll(".plan-toggle-btn")) {
+      b.classList.toggle("active", b === btn);
+    }
+    renderPlan();
   });
 
   document.querySelector(".inspector-tabs").addEventListener("click", (e) => {

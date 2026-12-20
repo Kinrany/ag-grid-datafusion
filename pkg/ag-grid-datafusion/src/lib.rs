@@ -25,20 +25,16 @@
 //! # }
 //! ```
 
-pub mod error;
-pub mod filter;
-pub mod query;
-pub mod types;
+mod error;
+mod filter;
+mod query;
+mod selection;
+mod types;
 
 pub use error::{Error, Result};
 pub use query::{
     Options, PlannedQuery, distinct_values, distinct_values_with_options, get_rows,
     get_rows_with_options, plan_get_rows,
 };
-pub use types::{
-    BigIntFilterModel, BooleanFilterModel, BooleanFilterOp, ColumnFilter, ColumnVO,
-    CombinedColumnFilter, DateFilterModel, DateFilterOp, GetRowsRequest, GetRowsResponse, GroupKey,
-    InfiniteRowsResponse, LogicalOperator, MultiColumnFilter, NumberFilterModel, NumberFilterOp,
-    SetColumnFilter, SimpleColumnFilter, SortDirection, SortModelItem, TextFilterModel,
-    TextFilterOp,
-};
+pub use selection::{RowId, RowSelection, filter_by_row_ids, filter_by_selection};
+pub use types::{FilterModel, GetRowsRequest, GetRowsResponse, InfiniteRowsResponse};
