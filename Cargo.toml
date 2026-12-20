@@ -1,0 +1,10 @@
+[package]
+name = "ag-grid-datafusion"
+version = "0.0.0"
+edition = "2024"
+description = "Serve AG Grid SSRM requests using DataFusion"
+documentation = "https://docs.rs/ag-grid-datafusion"
+homepage = "https://github.com/kinrany/ag-grid-datafusion"
+repository = "https://github.com/kinrany/ag-grid-datafusion.git"
+license = "MIT OR Apache-2.0"
+publish = true
