@@ -44,7 +44,9 @@ build-demo:
         target/wasm32-unknown-unknown/wasm-release/ag_grid_datafusion_demo.wasm
     if command -v wasm-opt >/dev/null 2>&1; then
         echo "Optimizing WASM binary with wasm-opt..."
-        wasm-opt -Os pkg/demo/web/pkg/ag_grid_datafusion_demo_bg.wasm -o pkg/demo/web/pkg/ag_grid_datafusion_demo_bg.wasm
+        wasm-opt -Os --all-features --strip-debug --strip-producers \
+            pkg/demo/web/pkg/ag_grid_datafusion_demo_bg.wasm \
+            -o pkg/demo/web/pkg/ag_grid_datafusion_demo_bg.wasm
     fi
     ls -lh pkg/demo/web/pkg/ag_grid_datafusion_demo_bg.wasm
 

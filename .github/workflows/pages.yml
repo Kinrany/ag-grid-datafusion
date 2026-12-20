@@ -26,16 +26,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: taiki-e/install-action@just
-
-      - name: Install binaryen
-        run: sudo apt-get update && sudo apt-get install -y binaryen
-
-      - name: Install wasm-bindgen-cli
+      - name: Determine wasm-bindgen version
+        id: wb
         run: |
           WB_VERSION=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/version = "|"/, ""); print; exit}' Cargo.lock)
-          echo "Installing wasm-bindgen-cli@${WB_VERSION}"
-          cargo install --locked wasm-bindgen-cli --version "${WB_VERSION}"
+          echo "version=${WB_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,wasm-opt,wasm-bindgen-cli@${{ steps.wb.outputs.version }}
 
       - name: Build demo
         run: just build-demo

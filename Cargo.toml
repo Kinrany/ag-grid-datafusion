@@ -26,7 +26,6 @@ inherits = "release"
 opt-level = "s"
 lto = true
 codegen-units = 1
-strip = "symbols"
 panic = "abort"
 
 # Avoid compiling zstd-sys C sources for wasm32-unknown-unknown (no wasm32 C toolchain required).
