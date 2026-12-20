@@ -1,10 +1,34 @@
-[package]
-name = "ag-grid-datafusion"
-version = "0.0.0"
+[workspace]
+resolver = "3"
+members = [
+    "pkg/ag-grid-datafusion",
+    "pkg/demo",
+]
+default-members = ["pkg/ag-grid-datafusion"]
+
+[workspace.package]
 edition = "2024"
-description = "Serve AG Grid SSRM requests using DataFusion"
-documentation = "https://docs.rs/ag-grid-datafusion"
-homepage = "https://github.com/kinrany/ag-grid-datafusion"
-repository = "https://github.com/kinrany/ag-grid-datafusion.git"
 license = "MIT OR Apache-2.0"
-publish = true
+repository = "https://github.com/kinrany/ag-grid-datafusion.git"
+homepage = "https://github.com/kinrany/ag-grid-datafusion"
+
+[workspace.dependencies]
+arrow-array = { version = "60", default-features = false }
+arrow-json = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+datafusion = { version = "56", default-features = false, features = ["string_expressions", "unicode_expressions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Avoid compiling zstd-sys C sources for wasm32-unknown-unknown (no wasm32 C toolchain required).
+[patch.crates-io]
+zstd = { path = "pkg/demo/patches/zstd-stub" }

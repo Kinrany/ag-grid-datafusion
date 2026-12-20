@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ag-grid-datafusion — In-Browser DataFusion + AG Grid WASM Demo</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title">
+          <span class="logo-dot"></span>
+          <h1>ag-grid-datafusion</h1>
+          <span class="pill pill-accent">WASM · DataFusion 56</span>
+        </div>
+        <p class="brand-sub">
+          Apache DataFusion &amp; Arrow executing AG Grid queries directly inside your browser
+        </p>
+      </div>
+
+      <div class="controls">
+        <div class="control-group" role="group" aria-label="Grid Mode">
+          <span class="control-label">Grid Mode</span>
+          <div class="segmented" id="mode-toggle">
+            <button type="button" class="seg-btn active" data-mode="community">
+              Community <span class="sub-tag">Infinite · MIT</span>
+            </button>
+            <button type="button" class="seg-btn" data-mode="enterprise">
+              Enterprise <span class="sub-tag">SSRM · Eval</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label class="control-label" for="row-count-select">Dataset Size</label>
+          <select id="row-count-select" class="select-input">
+            <option value="10000">10,000 rows</option>
+            <option value="50000" selected>50,000 rows</option>
+            <option value="250000">250,000 rows</option>
+          </select>
+        </div>
+
+        <button type="button" id="reset-btn" class="action-btn" title="Clear filters, sorts, and grouping">
+          Reset View
+        </button>
+        <button type="button" id="toggle-inspector-btn" class="action-btn action-btn-secondary">
+          Hide Inspector
+        </button>
+        <a
+          class="repo-link"
+          href="https://github.com/kinrany/ag-grid-datafusion"
+          target="_blank"
+          rel="noreferrer"
+        >
+          GitHub ↗
+        </a>
+      </div>
+    </header>
+
+    <div class="status-strip">
+      <div class="status-left">
+        <span id="status-badge" class="status-dot loading"></span>
+        <span id="status-text">Initializing DataFusion WASM engine…</span>
+      </div>
+      <div class="status-metrics">
+        <span class="metric">
+          <span class="metric-label">Engine</span>
+          <strong id="metric-mode">Community Infinite Row Model</strong>
+        </span>
+        <span class="metric">
+          <span class="metric-label">Last Query</span>
+          <strong id="metric-latency">—</strong>
+        </span>
+        <span class="metric">
+          <span class="metric-label">Block</span>
+          <strong id="metric-block">—</strong>
+        </span>
+        <span class="metric">
+          <span class="metric-label">Matched Rows</span>
+          <strong id="metric-total">—</strong>
+        </span>
+      </div>
+    </div>
+
+    <div id="enterprise-banner" class="eval-banner hidden">
+      <span>
+        <strong>Enterprise SSRM Mode</strong> — unlocks drag-and-drop Row Grouping
+        (<code>region → country → category</code>), server-side Aggregations
+        (<code>sum(revenue)</code>, <code>avg(margin_pct)</code>, <code>sum(units)</code>), and Set
+        Filters populated via <code>datasource.distinct_values()</code>.
+      </span>
+      <span class="eval-badge">AG Grid Enterprise Evaluation Build</span>
+    </div>
+
+    <main class="workspace" id="workspace">
+      <section class="grid-pane">
+        <div id="grid-container" class="grid-container"></div>
+      </section>
+
+      <aside class="inspector-pane" id="inspector-pane" aria-label="Live Query Inspector">
+        <div class="inspector-header">
+          <div>
+            <h2>Live Query Inspector</h2>
+            <p class="inspector-sub">
+              Updated on every scroll, sort, filter, or group expansion
+            </p>
+          </div>
+          <div class="inspector-pills">
+            <span id="inspector-latency" class="pill pill-latency">— ms</span>
+            <span id="inspector-grouping" class="pill pill-neutral">Leaf</span>
+          </div>
+        </div>
+
+        <div class="inspector-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="plan" role="tab">
+            DataFusion Plan
+          </button>
+          <button type="button" class="tab-btn" data-tab="request" role="tab">
+            AG Grid Request
+          </button>
+          <button type="button" class="tab-btn" data-tab="response" role="tab">
+            Response Preview
+          </button>
+        </div>
+
+        <div class="inspector-body">
+          <div class="tab-panel active" data-panel="plan">
+            <div class="panel-meta">
+              <span>LogicalPlan generated by <code>ag_grid_datafusion::plan_get_rows</code></span>
+              <span id="plan-range"></span>
+            </div>
+            <pre id="inspector-plan" class="code-box">Waiting for first query…</pre>
+          </div>
+
+          <div class="tab-panel" data-panel="request">
+            <div class="panel-meta">
+              <span>JSON deserialized into <code>GetRowsRequest</code></span>
+            </div>
+            <pre id="inspector-request" class="code-box">{}</pre>
+          </div>
+
+          <div class="tab-panel" data-panel="response">
+            <div class="panel-meta">
+              <span>Serialized <code>GetRowsResponse</code> (first 5 rows shown)</span>
+            </div>
+            <pre id="inspector-response" class="code-box">{}</pre>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="demo-footer">
+      <span>
+        Built with
+        <a href="https://github.com/kinrany/ag-grid-datafusion" target="_blank" rel="noreferrer">ag-grid-datafusion</a>
+        · Apache DataFusion + AG Grid
+      </span>
+      <span>
+        Developed with Gemini (Google) via GitHub Copilot SDK in VS Code, overseen by
+        <a href="https://github.com/kinrany" target="_blank" rel="noreferrer">@kinrany</a>
+      </span>
+    </footer>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

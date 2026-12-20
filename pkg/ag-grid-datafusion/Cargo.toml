@@ -1,0 +1,30 @@
+[package]
+name = "ag-grid-datafusion"
+version = "0.1.0"
+edition.workspace = true
+description = "Serve AG Grid SSRM requests using DataFusion"
+documentation = "https://docs.rs/ag-grid-datafusion"
+readme = "../../README.md"
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords = ["ag-grid", "arrow", "datafusion", "datagrid", "ssrm"]
+categories = ["database", "web-programming"]
+publish = true
+
+[features]
+default = []
+parquet = ["datafusion/parquet"]
+sql = ["datafusion/sql"]
+
+[dependencies]
+arrow-array.workspace = true
+arrow-json.workspace = true
+arrow-schema.workspace = true
+datafusion.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
