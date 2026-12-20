@@ -19,7 +19,7 @@ fmt-check:
 # Run clippy across the workspace (native + wasm32 demo target)
 lint:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
-    cargo clippy -p ag-grid-datafusion-demo --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy -p ag-grid-datafusion-demo --target wasm32-unknown-unknown --config 'patch.crates-io.zstd.path="pkg/demo/patches/zstd-stub"' -- -D warnings
 
 # Run tests for ag-grid-datafusion with all features enabled
 test:
@@ -34,7 +34,7 @@ build-demo:
     #!/usr/bin/env bash
     set -euo pipefail
     echo "Building ag-grid-datafusion-demo for wasm32-unknown-unknown (wasm-release)..."
-    cargo build -p ag-grid-datafusion-demo --target wasm32-unknown-unknown --profile wasm-release
+    cargo build -p ag-grid-datafusion-demo --target wasm32-unknown-unknown --profile wasm-release --config 'patch.crates-io.zstd.path="pkg/demo/patches/zstd-stub"'
     mkdir -p pkg/demo/web/pkg
     echo "Generating wasm-bindgen JS bindings in pkg/demo/web/pkg..."
     wasm-bindgen \

@@ -2,17 +2,13 @@
 
 use std::sync::Arc;
 
-use ag_grid_datafusion::{
-    Error, FilterModel, GetRowsRequest, Options, RowId, RowSelection, distinct_values,
-    distinct_values_with_options, filter_by_row_ids, filter_by_selection, get_rows,
-    get_rows_with_options, plan_get_rows,
-};
+use ag_grid_datafusion::{Error, RequestJson as Request, ResponseJson as Response};
 use arrow_array::{
     ArrayRef, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
     TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use datafusion::prelude::{DataFrame, SessionContext, col, lit};
+use datafusion::prelude::{DataFrame, SessionContext};
 use serde_json::{Value, json};
 
 fn sample_batch() -> RecordBatch {
@@ -130,8 +126,46 @@ async fn setup_df() -> DataFrame {
     ctx.table("athletes").await.expect("athletes table")
 }
 
-fn parse_req(json: Value) -> GetRowsRequest {
-    serde_json::from_value(json).expect("valid GetRowsRequest")
+fn parse_req(json: Value) -> Request {
+    serde_json::from_value(json).expect("valid Request")
+}
+
+async fn run_query(df: DataFrame, req: &Request) -> ag_grid_datafusion::Result<Response> {
+    req.execute(df).await
+}
+
+async fn get_rows(df: DataFrame, req: &Request) -> ag_grid_datafusion::Result<Response> {
+    run_query(df, req).await
+}
+
+async fn run_distinct(
+    df: DataFrame,
+    col_id: &str,
+    filter_model: Option<&Value>,
+) -> ag_grid_datafusion::Result<Vec<Value>> {
+    let mut req = json!({
+        "rowGroupCols": [{ "id": col_id, "field": col_id }],
+        "valueCols": [],
+        "sortModel": [{ "colId": col_id, "sort": "asc" }]
+    });
+    if let Some(fm) = filter_model {
+        req["filterModel"] = fm.clone();
+    }
+    let req: Request = serde_json::from_value(req)?;
+    let resp = req.execute(df).await?;
+    Ok(resp
+        .row_data
+        .into_iter()
+        .map(|mut map| map.remove(col_id).unwrap_or(Value::Null))
+        .collect())
+}
+
+async fn distinct_values(
+    df: DataFrame,
+    col_id: &str,
+    filter_model: Option<&Value>,
+) -> ag_grid_datafusion::Result<Vec<Value>> {
+    run_distinct(df, col_id, filter_model).await
 }
 
 #[tokio::test]
@@ -155,9 +189,8 @@ async fn pagination_and_infinite_row_model_wire_compat() {
         .collect();
     assert_eq!(ids, vec![2, 3, 4]);
 
-    let infinite = resp.into_infinite_rows();
-    assert_eq!(infinite.last_row, Some(6));
-    assert_eq!(infinite.rows_this_block.len(), 3);
+    assert_eq!(resp.row_count, Some(6));
+    assert_eq!(resp.row_data.len(), 3);
 }
 
 #[tokio::test]
@@ -173,13 +206,6 @@ async fn text_filters_case_insensitive_and_sensitive_and_blanks() {
     let resp = get_rows(df.clone(), &req).await.unwrap();
     assert_eq!(resp.row_count, Some(1));
     assert_eq!(resp.row_data[0]["athlete"], json!("Alice"));
-
-    // Case-sensitive contains
-    let opts = Options::new().with_case_insensitive_text_filter(false);
-    let resp_cs = get_rows_with_options(df.clone(), &req, &opts)
-        .await
-        .unwrap();
-    assert_eq!(resp_cs.row_count, Some(0));
 
     // Special characters in column name + LIKE metacharacters (`%`, `_`) escaped
     let req_special = parse_req(json!({
@@ -483,10 +509,9 @@ async fn distinct_values_for_set_filter() {
     );
 
     // Distinct values filtered by another column
-    let filter_model: FilterModel = serde_json::from_value(json!({
+    let filter_model = json!({
         "sport": { "filterType": "text", "type": "equals", "filter": "Swimming" }
-    }))
-    .unwrap();
+    });
     let swimming_countries = distinct_values(df, "country", Some(&filter_model))
         .await
         .unwrap();
@@ -508,13 +533,6 @@ async fn validation_and_error_cases() {
     assert!(matches!(
         get_rows(df.clone(), &req_bad_pivot).await,
         Err(Error::UnknownColumn(c)) if c == "nonexistent_pivot"
-    ));
-
-    // Empty pivot separator rejected
-    let opts_empty_sep = Options::new().with_pivot_separator("");
-    assert!(matches!(
-        get_rows_with_options(df.clone(), &parse_req(json!({})), &opts_empty_sep).await,
-        Err(Error::InvalidConfiguration(_))
     ));
 
     // pivotCols ignored when pivotMode is false
@@ -570,7 +588,7 @@ async fn validation_and_error_cases() {
 }
 
 #[tokio::test]
-async fn plan_get_rows_and_execute() {
+async fn execute_request_returns_rows_and_count() {
     let df = setup_df().await;
 
     let req = parse_req(json!({
@@ -579,13 +597,7 @@ async fn plan_get_rows_and_execute() {
         "sortModel": [{ "colId": "id", "sort": "desc" }]
     }));
 
-    let planned = plan_get_rows(df.clone(), &req, &Options::default())
-        .await
-        .unwrap();
-    assert!(!planned.is_grouping);
-    assert_eq!(planned.count_df.clone().count().await.unwrap(), 6);
-
-    let resp = planned.execute().await.unwrap();
+    let resp = req.execute(df).await.unwrap();
     assert_eq!(resp.row_count, Some(6));
     assert_eq!(resp.row_data.len(), 2);
     assert_eq!(resp.row_data[0]["id"], json!(6));
@@ -737,552 +749,6 @@ async fn col_id_to_field_resolution_for_column_vo_and_aliases() {
     assert_eq!(resp.row_data[1]["gold"], json!(7));
     assert_eq!(resp.row_data[2]["country"], json!("UK"));
     assert_eq!(resp.row_data[2]["gold"], json!(1));
-
-    // Options column alias for leaf-level filter, sort, and distinct_values.
-    let options = Options::new().with_column_alias("athlete_col", "athlete");
-    let req_leaf = parse_req(json!({
-        "filterModel": {
-            "athlete_col": { "filterType": "text", "type": "contains", "filter": "a" }
-        },
-        "sortModel": [{ "colId": "athlete_col", "sort": "asc" }]
-    }));
-    let resp_leaf = get_rows_with_options(df.clone(), &req_leaf, &options)
-        .await
-        .unwrap();
-    let names: Vec<_> = resp_leaf
-        .row_data
-        .iter()
-        .map(|r| r["athlete"].clone())
-        .collect();
-    assert_eq!(
-        names,
-        vec![json!("Alice"), json!("Charlie"), json!("Diana")]
-    );
-
-    let distinct = distinct_values_with_options(df, "athlete_col", None, &options)
-        .await
-        .unwrap();
-    assert!(distinct.contains(&json!("Alice")));
-}
-
-#[tokio::test]
-async fn deterministic_tie_breaker_pagination_across_partitions() {
-    use datafusion::datasource::MemTable;
-    use datafusion::prelude::SessionConfig;
-
-    let batch = sample_batch();
-    let schema = batch.schema();
-    // Split into 3 separate batches across multiple partitions so execution order would be
-    // non-deterministic without a tie-breaker sort.
-    let part1 = vec![batch.slice(0, 2)];
-    let part2 = vec![batch.slice(2, 2)];
-    let part3 = vec![batch.slice(4, 2)];
-    let table = MemTable::try_new(schema, vec![part1, part2, part3]).unwrap();
-
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
-    ctx.register_table("athletes", Arc::new(table)).unwrap();
-    let df = ctx.table("athletes").await.unwrap();
-
-    let options = Options::new().with_id_column("id");
-
-    // Sort by non-unique column `sport ASC`:
-    // Swimming -> ids [1, 3, 5], Track -> ids [2, 4, 6]
-    let mut collected_ids = Vec::new();
-    for (start, end) in [(0, 2), (2, 4), (4, 6)] {
-        let req = parse_req(json!({
-            "startRow": start,
-            "endRow": end,
-            "sortModel": [{ "colId": "sport", "sort": "asc" }]
-        }));
-        let resp = get_rows_with_options(df.clone(), &req, &options)
-            .await
-            .unwrap();
-        assert_eq!(resp.row_count, Some(6));
-        assert_eq!(resp.row_data.len(), 2);
-        for row in resp.row_data {
-            collected_ids.push(row["id"].as_i64().unwrap());
-        }
-    }
-    assert_eq!(collected_ids, vec![1, 3, 5, 2, 4, 6]);
-
-    // Grouped query sorted by non-unique aggregated sum(gold) DESC (Canada=7, USA=7, UK=1, null=null)
-    // must deterministically tie-break by active group column (`country ASC`) even with default Options.
-    let mut grouped_countries = Vec::new();
-    for (start, end) in [(0, 2), (2, 4)] {
-        let req = parse_req(json!({
-            "startRow": start,
-            "endRow": end,
-            "rowGroupCols": [{ "id": "country", "field": "country" }],
-            "valueCols": [{ "id": "gold", "field": "gold", "aggFunc": "sum" }],
-            "sortModel": [{ "colId": "gold", "sort": "desc" }]
-        }));
-        let resp = get_rows(df.clone(), &req).await.unwrap();
-        assert_eq!(resp.row_count, Some(4));
-        assert_eq!(resp.row_data.len(), 2);
-        for row in resp.row_data {
-            grouped_countries.push(row["country"].clone());
-        }
-    }
-    assert_eq!(
-        grouped_countries,
-        vec![json!("Canada"), json!("USA"), json!("UK"), Value::Null]
-    );
-}
-
-#[tokio::test]
-async fn synthetic_row_id_field_collision_free_grouping_and_composite_key() {
-    use std::collections::HashSet;
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("country", DataType::Utf8, true),
-        Field::new("category", DataType::Utf8, true),
-    ]));
-    // Include NULL, empty string "", literal "null", and delimiter-heavy values.
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
-            Arc::new(StringArray::from(vec![
-                None,
-                Some(""),
-                Some("null"),
-                Some("North/America"),
-                Some("Europe:West"),
-            ])),
-            Arc::new(StringArray::from(vec![
-                Some("Storage"),
-                Some("Storage"),
-                Some("Storage"),
-                Some("Storage"),
-                Some("Storage"),
-            ])),
-        ],
-    )
-    .unwrap();
-
-    let ctx = SessionContext::new();
-    let df = ctx.read_batch(batch).unwrap();
-
-    let options = Options::new()
-        .with_unique_key(["country", "id"])
-        .with_row_id_field("__row_id");
-
-    // 1. Root group level (by country)
-    let req_root = parse_req(json!({
-        "rowGroupCols": [
-            { "id": "country", "field": "country" },
-            { "id": "category", "field": "category" }
-        ],
-        "groupKeys": []
-    }));
-    let resp_root = get_rows_with_options(df.clone(), &req_root, &options)
-        .await
-        .unwrap();
-    let root_ids: Vec<&str> = resp_root
-        .row_data
-        .iter()
-        .map(|r| r["__row_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        root_ids,
-        vec![
-            r#"g:[""]"#,
-            r#"g:["Europe:West"]"#,
-            r#"g:["North/America"]"#,
-            r#"g:["null"]"#,
-            r#"g:[null]"#,
-        ]
-    );
-
-    // 2. Second group level under different parent keys with identical child value ("Storage")
-    let mut all_ids: HashSet<String> = root_ids.iter().map(|s| (*s).to_owned()).collect();
-    for parent_key in [
-        json!(null),
-        json!(""),
-        json!("null"),
-        json!("North/America"),
-    ] {
-        let req_l2 = parse_req(json!({
-            "rowGroupCols": [
-                { "id": "country", "field": "country" },
-                { "id": "category", "field": "category" }
-            ],
-            "groupKeys": [parent_key]
-        }));
-        let resp_l2 = get_rows_with_options(df.clone(), &req_l2, &options)
-            .await
-            .unwrap();
-        assert_eq!(resp_l2.row_count, Some(1));
-        let id = resp_l2.row_data[0]["__row_id"].as_str().unwrap().to_owned();
-        assert!(id.starts_with("g:"));
-        assert!(all_ids.insert(id), "duplicate group row ID across parents");
-    }
-
-    // 3. Leaf level with composite unique_key ["country", "id"]
-    let req_leaf = parse_req(json!({}));
-    let resp_leaf = get_rows_with_options(df, &req_leaf, &options)
-        .await
-        .unwrap();
-    assert_eq!(resp_leaf.row_count, Some(5));
-    let leaf_ids: Vec<&str> = resp_leaf
-        .row_data
-        .iter()
-        .map(|r| r["__row_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        leaf_ids,
-        vec![
-            r#"l:["",2]"#,
-            r#"l:["Europe:West",5]"#,
-            r#"l:["North/America",4]"#,
-            r#"l:["null",3]"#,
-            r#"l:[null,1]"#,
-        ]
-    );
-    for id in leaf_ids {
-        assert!(
-            all_ids.insert(id.to_owned()),
-            "leaf ID collided with another ID: {id}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn unique_key_and_row_id_field_validation_errors() {
-    let df = setup_df().await;
-
-    // Nonexistent column in unique_key -> UnknownColumn
-    let opts_bad_key = Options::new().with_id_column("does_not_exist");
-    let req = parse_req(json!({}));
-    assert!(matches!(
-        get_rows_with_options(df.clone(), &req, &opts_bad_key).await,
-        Err(Error::UnknownColumn(col)) if col == "does_not_exist"
-    ));
-
-    // row_id_field without unique_key/unique_exprs on a leaf query falls back to "r:<skip + idx>"
-    let opts_missing_key = Options::new().with_row_id_field("__row_id");
-    let resp_fallback = get_rows_with_options(df.clone(), &req, &opts_missing_key)
-        .await
-        .unwrap();
-    assert_eq!(resp_fallback.row_count, Some(6));
-    let fallback_ids: Vec<&str> = resp_fallback
-        .row_data
-        .iter()
-        .map(|r| r["__row_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(fallback_ids, vec!["r:0", "r:1", "r:2", "r:3", "r:4", "r:5"]);
-
-    // Offset respects startRow
-    let req_offset = parse_req(json!({ "startRow": 100, "endRow": 105 }));
-    let resp_offset = get_rows_with_options(df.clone(), &req_offset, &opts_missing_key)
-        .await
-        .unwrap();
-    assert!(resp_offset.row_data.is_empty());
-
-    let req_page = parse_req(json!({ "startRow": 2, "endRow": 4 }));
-    let resp_page = get_rows_with_options(df.clone(), &req_page, &opts_missing_key)
-        .await
-        .unwrap();
-    let page_ids: Vec<&str> = resp_page
-        .row_data
-        .iter()
-        .map(|r| r["__row_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(page_ids, vec!["r:2", "r:3"]);
-
-    // row_id_field without unique_key IS allowed on a grouped query (uses active group column)
-    let req_grouped = parse_req(json!({
-        "rowGroupCols": [{ "id": "country", "field": "country" }],
-        "groupKeys": []
-    }));
-    let resp_grouped = get_rows_with_options(df, &req_grouped, &opts_missing_key)
-        .await
-        .unwrap();
-    assert_eq!(resp_grouped.row_count, Some(4));
-    assert!(
-        resp_grouped
-            .row_data
-            .iter()
-            .all(|r| r["__row_id"].as_str().unwrap().starts_with("g:"))
-    );
-}
-
-#[tokio::test]
-async fn id_expr_and_hide_unique_key() {
-    let df = setup_df().await;
-
-    // 1. with_id_expr projects __ag_df_uid_0 for sorting/IDs and strips it from row_data.
-    let opts_expr = Options::new()
-        .with_id_expr(col("id") * lit(10_i64))
-        .with_row_id_field("__row_id");
-    let req = parse_req(json!({
-        "sortModel": [{ "colId": "sport", "sort": "asc" }]
-    }));
-    let resp = get_rows_with_options(df.clone(), &req, &opts_expr)
-        .await
-        .unwrap();
-    assert_eq!(resp.row_count, Some(6));
-    let ids: Vec<&str> = resp
-        .row_data
-        .iter()
-        .map(|r| r["__row_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        vec!["l:[10]", "l:[30]", "l:[50]", "l:[20]", "l:[40]", "l:[60]"]
-    );
-    for row in &resp.row_data {
-        assert!(
-            !row.keys().any(|k| k.starts_with("__ag_df_uid_")),
-            "temporary uid column leaked into row_data: {:?}",
-            row.keys().collect::<Vec<_>>()
-        );
-    }
-
-    // 2. with_hide_unique_key strips named unique_key columns after populating row_id_field.
-    let opts_hidden = Options::new()
-        .with_id_column("id")
-        .with_hide_unique_key(true)
-        .with_row_id_field("__row_id");
-    let resp_hidden = get_rows_with_options(df, &parse_req(json!({})), &opts_hidden)
-        .await
-        .unwrap();
-    assert_eq!(resp_hidden.row_count, Some(6));
-    assert_eq!(resp_hidden.row_data[0]["__row_id"], json!("l:[1]"));
-    for row in &resp_hidden.row_data {
-        assert!(!row.contains_key("id"), "hidden unique_key leaked");
-    }
-}
-
-#[test]
-fn row_id_parsing_and_validation() {
-    // Valid variants and round-trip Display / serde
-    let leaf = RowId::parse(r#"l:[1,"abc",true,null,2.5]"#).unwrap();
-    assert_eq!(
-        leaf,
-        RowId::Leaf(vec![
-            json!(1),
-            json!("abc"),
-            json!(true),
-            Value::Null,
-            json!(2.5)
-        ])
-    );
-    assert_eq!(leaf.to_string(), r#"l:[1,"abc",true,null,2.5]"#);
-    assert_eq!(leaf.as_leaf().unwrap().len(), 5);
-    assert!(leaf.as_group().is_none());
-    assert!(leaf.clone().into_leaf_arity(5).is_ok());
-    assert!(matches!(
-        leaf.into_leaf_arity(2),
-        Err(Error::InvalidRowId(_))
-    ));
-
-    let group = RowId::parse(r#"g:["USA","Swimming"]"#).unwrap();
-    assert_eq!(
-        group.as_group().unwrap(),
-        &[json!("USA"), json!("Swimming")]
-    );
-    assert_eq!(group.to_string(), r#"g:["USA","Swimming"]"#);
-
-    let offset0 = RowId::parse("r:0").unwrap();
-    assert_eq!(offset0, RowId::Offset(0));
-    assert_eq!(offset0.to_string(), "r:0");
-
-    let offset42 = RowId::parse("r:42").unwrap();
-    assert_eq!(offset42, RowId::Offset(42));
-    assert_eq!(offset42.to_string(), "r:42");
-
-    let pivot_root = RowId::parse(r#"g:["__pivot_root__"]"#).unwrap();
-    assert_eq!(pivot_root, RowId::PivotRoot);
-    assert_eq!(pivot_root.to_string(), r#"g:["__pivot_root__"]"#);
-
-    assert_eq!(RowId::parse("ROOT_NODE_ID").unwrap(), RowId::GrandTotal);
-    assert_eq!(
-        RowId::parse("rowGroupFooter_ROOT_NODE_ID").unwrap(),
-        RowId::GrandTotal
-    );
-
-    // Invalid inputs
-    for bad in [
-        "",
-        "x:[1]",
-        "l:[]",
-        "g:[]",
-        "l:1",
-        "l:[[1]]",
-        "l:[{\"a\":1}]",
-        "g:[{\"a\":1}]",
-        "r:",
-        "r:01",
-        "r:-1",
-        "r:+1",
-        "r:abc",
-    ] {
-        assert!(
-            matches!(RowId::parse(bad), Err(Error::InvalidRowId(_))),
-            "expected InvalidRowId for `{bad}`"
-        );
-    }
-}
-
-#[tokio::test]
-async fn filter_by_row_ids_and_validation() {
-    let df = setup_df().await;
-    let opts = Options::new().with_id_column("id");
-
-    // Empty ids -> 0 rows
-    let empty_df = filter_by_row_ids(df.clone(), &[], &opts).unwrap();
-    assert_eq!(empty_df.count().await.unwrap(), 0);
-
-    // Single-column non-null key matching
-    let ids = vec![
-        RowId::parse("l:[2]").unwrap(),
-        RowId::parse("l:[5]").unwrap(),
-    ];
-    let filtered = filter_by_row_ids(df.clone(), &ids, &opts).unwrap();
-    let mut matched: Vec<i64> = filtered
-        .collect()
-        .await
-        .unwrap()
-        .iter()
-        .flat_map(|b| {
-            b.column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .to_vec()
-        })
-        .collect();
-    matched.sort_unstable();
-    assert_eq!(matched, vec![2, 5]);
-
-    // Computed unique_expr key works and strips temp columns
-    let opts_expr = Options::new().with_id_expr(col("id") * lit(10_i64));
-    let expr_ids = vec![RowId::parse("l:[30]").unwrap()];
-    let expr_df = filter_by_row_ids(df.clone(), &expr_ids, &opts_expr).unwrap();
-    assert!(
-        !expr_df
-            .schema()
-            .fields()
-            .iter()
-            .any(|f| f.name().starts_with("__ag_df_uid_"))
-    );
-    assert_eq!(expr_df.count().await.unwrap(), 1);
-
-    // Non-leaf RowIds rejected with InvalidSelection
-    for non_leaf in [
-        RowId::Offset(0),
-        RowId::Group(vec![json!("USA")]),
-        RowId::PivotRoot,
-        RowId::GrandTotal,
-    ] {
-        assert!(matches!(
-            filter_by_row_ids(df.clone(), &[non_leaf], &opts),
-            Err(Error::InvalidSelection(_))
-        ));
-    }
-
-    // Wrong arity / type mismatch rejected with InvalidRowId
-    assert!(matches!(
-        filter_by_row_ids(df.clone(), &[RowId::parse("l:[1,2]").unwrap()], &opts),
-        Err(Error::InvalidRowId(_))
-    ));
-    assert!(matches!(
-        filter_by_row_ids(df, &[RowId::parse(r#"l:["not_an_int"]"#).unwrap()], &opts),
-        Err(Error::InvalidRowId(_))
-    ));
-}
-
-#[tokio::test]
-async fn filter_by_selection_flat_hierarchical_and_nullable() {
-    let df = setup_df().await;
-    let opts = Options::new().with_id_column("id");
-
-    let collect_ids = |d: DataFrame| async move {
-        let mut out: Vec<i64> = d
-            .collect()
-            .await
-            .unwrap()
-            .iter()
-            .flat_map(|b| {
-                b.column_by_name("id")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .values()
-                    .to_vec()
-            })
-            .collect();
-        out.sort_unstable();
-        out
-    };
-
-    // 1. Plain Vec<RowId> via From<Vec<RowId>> for RowSelection
-    let sel_vec: RowSelection = vec![
-        RowId::parse("l:[1]").unwrap(),
-        RowId::parse("l:[4]").unwrap(),
-    ]
-    .into();
-    let res_vec = filter_by_selection(df.clone(), &sel_vec, &[] as &[&str], None, &opts).unwrap();
-    assert_eq!(collect_ids(res_vec).await, vec![1, 4]);
-
-    // 2. Flat selectAll: true excluding a row, ignoring ROOT_NODE_ID
-    let sel_all: RowSelection = serde_json::from_value(json!({
-        "selectAll": true,
-        "toggledNodes": ["l:[2]", "ROOT_NODE_ID"]
-    }))
-    .unwrap();
-    let res_all = filter_by_selection(df.clone(), &sel_all, &[] as &[&str], None, &opts).unwrap();
-    assert_eq!(collect_ids(res_all).await, vec![1, 3, 4, 5, 6]);
-
-    // 3. Nullable group column with selectAll: true excluding a non-null group MUST keep NULL row (id=6)!
-    let sel_nullable: RowSelection = serde_json::from_value(json!({
-        "selectAll": true,
-        "toggledNodes": [r#"g:["USA"]"#]
-    }))
-    .unwrap();
-    let group_cols = vec!["country".to_owned()];
-    let res_nullable =
-        filter_by_selection(df.clone(), &sel_nullable, &group_cols, None, &opts).unwrap();
-    assert_eq!(collect_ids(res_nullable).await, vec![3, 4, 5, 6]);
-
-    // 4. Hierarchical selection: selectAll: false, Canada selected except id=4; USA partially selected (id=1)
-    let sel_hier: RowSelection = serde_json::from_value(json!({
-        "selectAll": false,
-        "toggledNodes": [
-            {
-                "nodeId": r#"g:["Canada"]"#,
-                "selectAllChildren": true,
-                "toggledNodes": ["l:[4]"]
-            },
-            {
-                "nodeId": r#"g:["USA"]"#,
-                "selectAllChildren": false,
-                "toggledNodes": ["l:[1]"]
-            }
-        ]
-    }))
-    .unwrap();
-    let res_hier = filter_by_selection(df.clone(), &sel_hier, &["country"], None, &opts).unwrap();
-    assert_eq!(collect_ids(res_hier).await, vec![1, 3]);
-
-    // 5. FilterModel applied before selection
-    let fm: FilterModel = serde_json::from_value(json!({
-        "sport": { "filterType": "text", "type": "equals", "filter": "Swimming" }
-    }))
-    .unwrap();
-    let sel_all_plain: RowSelection = serde_json::from_value(json!({
-        "selectAll": true,
-        "toggledNodes": []
-    }))
-    .unwrap();
-    let res_filtered =
-        filter_by_selection(df, &sel_all_plain, &[] as &[&str], Some(&fm), &opts).unwrap();
-    assert_eq!(collect_ids(res_filtered).await, vec![1, 3, 5]);
 }
 
 #[tokio::test]
@@ -1431,185 +897,30 @@ async fn advanced_filter_nested_joins_all_types_and_set_null_semantics() {
     let resp_none_empty = get_rows(df.clone(), &req_none_empty).await.unwrap();
     assert_eq!(resp_none_empty.row_count, Some(6));
 
-    // Empty join is a no-op (is_empty() == true, matches all rows)
-    let empty_join_fm: FilterModel = serde_json::from_value(json!({
-        "filterType": "join",
-        "type": "AND",
-        "conditions": []
-    }))
-    .unwrap();
-    assert!(empty_join_fm.is_empty());
+    // Empty join is a no-op (matches all rows)
+    let empty_join_req = parse_req(json!({
+        "filterModel": {
+            "filterType": "join",
+            "type": "AND",
+            "conditions": []
+        }
+    }));
+    let resp_empty_join = get_rows(df.clone(), &empty_join_req).await.unwrap();
+    assert_eq!(resp_empty_join.row_count, Some(6));
 
-    // Round-trip serialization preserves exact AG Grid AdvancedFilterModel wire format
-    let adv_json = json!({
-        "filterType": "join",
-        "type": "OR",
-        "conditions": [
-            { "filterType": "text", "colId": "country", "type": "equals", "filter": "USA" },
-            { "filterType": "boolean", "colId": "active", "type": "true" }
-        ]
-    });
-    let parsed: FilterModel = serde_json::from_value(adv_json.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&parsed).unwrap(), adv_json);
-
-    // distinct_values_with_options with AdvancedFilterModel
-    let adv_filter: FilterModel = serde_json::from_value(json!({
+    // distinct_values with AdvancedFilterModel
+    let adv_filter = json!({
         "filterType": "join",
         "type": "AND",
         "conditions": [
             { "filterType": "text", "colId": "sport", "type": "equals", "filter": "Swimming" },
             { "filterType": "number", "colId": "gold", "type": "greaterThan", "filter": 2 }
         ]
-    }))
-    .unwrap();
-    let distinct = distinct_values_with_options(df, "country", Some(&adv_filter), &Options::new())
+    });
+    let distinct = distinct_values(df, "country", Some(&adv_filter))
         .await
         .unwrap();
     assert_eq!(distinct, vec![json!("Canada"), json!("USA")]);
-}
-
-#[tokio::test]
-async fn date_preset_filters_and_month_clamping() {
-    // Build a dataset spanning 2023-08-30 through 2024-03-16 on both Date32 and Timestamp columns
-    // to exercise today, yesterday, thisWeek (Mon vs Sun), thisMonth, lastMonth, thisQuarter,
-    // yearToDate, last7Days, and last6Months (with month-end / leap-year clamping).
-    let dates = [
-        (1, "2023-08-30", 19600), // before Aug 31 - 6m? (for 2024-03-10 -> 2023-09-10)
-        (2, "2023-09-10", 19611), // exactly 6 months before 2024-03-10
-        (3, "2024-01-01", 19723), // start of 2024 / Q1
-        (4, "2024-02-28", 19781), // Feb 28 (clamped 6m before 2024-08-31 is Feb 29 in leap 2024)
-        (5, "2024-02-29", 19782), // leap day 2024-02-29
-        (6, "2024-03-03", 19785), // Sunday, 7 days before 2024-03-10
-        (7, "2024-03-04", 19786), // Monday of week containing 2024-03-10 (Mon-start)
-        (8, "2024-03-09", 19791), // Saturday, yesterday relative to 2024-03-10
-        (9, "2024-03-10", 19792), // Sunday, "today" = 2024-03-10
-        (10, "2024-03-11", 19793), // Monday, tomorrow relative to 2024-03-10
-        (11, "2024-03-16", 19798), // Saturday of week starting Sunday 2024-03-10
-        (12, "2024-08-31", 19966), // Aug 31 (used to test month-end clamping)
-    ];
-
-    let day_us = 86_400_i64 * 1_000_000;
-    let ids: Vec<i64> = dates.iter().map(|(id, _, _)| *id).collect();
-    let d32s: Vec<i32> = dates.iter().map(|(_, _, d)| *d).collect();
-    // Place timestamps at 23:59:59 to verify half-open `[from 00:00:00, to 00:00:00)` includes late-day rows.
-    let ts: Vec<i64> = dates
-        .iter()
-        .map(|(_, _, d)| i64::from(*d) * day_us + (23 * 3600 + 59 * 60 + 59) * 1_000_000)
-        .collect();
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("d", DataType::Date32, false),
-        Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Microsecond, None),
-            false,
-        ),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(Date32Array::from(d32s)),
-            Arc::new(TimestampMicrosecondArray::from(ts)),
-        ],
-    )
-    .unwrap();
-    let ctx = SessionContext::new();
-    let df = ctx.read_batch(batch).unwrap();
-
-    let run_preset = |col: &str, preset: &str, opts: Options| {
-        let df = df.clone();
-        let req = parse_req(json!({
-            "filterModel": {
-                col: { "filterType": "date", "type": preset }
-            },
-            "sortModel": [{ "colId": "id", "sort": "asc" }]
-        }));
-        async move {
-            let resp = get_rows_with_options(df, &req, &opts).await.unwrap();
-            resp.row_data
-                .iter()
-                .map(|r| r["id"].as_i64().unwrap())
-                .collect::<Vec<_>>()
-        }
-    };
-
-    // Reference date: Sunday, 2024-03-10
-    let opts = Options::new().with_today(2024, 3, 10);
-
-    // today -> [2024-03-10, 2024-03-11) on both Date32 and Timestamp
-    assert_eq!(run_preset("d", "today", opts.clone()).await, vec![9]);
-    assert_eq!(run_preset("ts", "today", opts.clone()).await, vec![9]);
-
-    // yesterday -> [2024-03-09, 2024-03-10)
-    assert_eq!(run_preset("d", "yesterday", opts.clone()).await, vec![8]);
-    assert_eq!(run_preset("ts", "yesterday", opts.clone()).await, vec![8]);
-
-    // thisWeek with Monday start (default): Sunday 2024-03-10 belongs to [2024-03-04, 2024-03-11)
-    assert_eq!(
-        run_preset("d", "thisWeek", opts.clone()).await,
-        vec![7, 8, 9]
-    );
-    // thisWeek with Sunday start: Sunday 2024-03-10 starts [2024-03-10, 2024-03-17)
-    let opts_sun = opts.clone().with_week_start_monday(false);
-    assert_eq!(run_preset("d", "thisWeek", opts_sun).await, vec![9, 10, 11]);
-
-    // thisMonth -> [2024-03-01, 2024-04-01)
-    assert_eq!(
-        run_preset("d", "thisMonth", opts.clone()).await,
-        vec![6, 7, 8, 9, 10, 11]
-    );
-
-    // lastMonth -> [2024-02-01, 2024-03-01)
-    assert_eq!(run_preset("d", "lastMonth", opts.clone()).await, vec![4, 5]);
-
-    // thisQuarter -> [2024-01-01, 2024-04-01)
-    assert_eq!(
-        run_preset("d", "thisQuarter", opts.clone()).await,
-        vec![3, 4, 5, 6, 7, 8, 9, 10, 11]
-    );
-
-    // yearToDate -> [2024-01-01, 2024-03-11)
-    assert_eq!(
-        run_preset("d", "yearToDate", opts.clone()).await,
-        vec![3, 4, 5, 6, 7, 8, 9]
-    );
-
-    // last7Days -> [2024-03-03, 2024-03-11)
-    assert_eq!(
-        run_preset("d", "last7Days", opts.clone()).await,
-        vec![6, 7, 8, 9]
-    );
-    assert_eq!(
-        run_preset("ts", "last7Days", opts.clone()).await,
-        vec![6, 7, 8, 9]
-    );
-
-    // last6Months from 2024-03-10 -> [2023-09-10, 2024-03-11)
-    assert_eq!(
-        run_preset("d", "last6Months", opts.clone()).await,
-        vec![2, 3, 4, 5, 6, 7, 8, 9]
-    );
-
-    // Month-end clamping: 2024-08-31 minus 6 months -> 2024-02-29 (leap year), excludes 2024-02-28 (id=4)
-    let opts_aug31 = Options::new().with_today(2024, 8, 31);
-    assert_eq!(
-        run_preset("d", "last6Months", opts_aug31).await,
-        vec![5, 6, 7, 8, 9, 10, 11, 12]
-    );
-
-    // Invalid reference date -> Error::InvalidConfiguration
-    let opts_bad = Options::new().with_today(2024, 2, 30);
-    let req_today = parse_req(json!({
-        "filterModel": {
-            "d": { "filterType": "date", "type": "today" }
-        }
-    }));
-    assert!(matches!(
-        get_rows_with_options(df, &req_today, &opts_bad).await,
-        Err(Error::InvalidConfiguration(_))
-    ));
 }
 
 #[tokio::test]
@@ -1646,10 +957,7 @@ async fn server_side_pivoting_single_multi_nulls_sorting_and_caps() {
     assert_eq!(resp.row_data[2]["Track_sum_gold"], Value::Null);
     assert_eq!(resp.row_data[3]["country"], Value::Null);
 
-    // 2. Multi-column pivot (`active` + `sport`) including NULL pivot value and custom separator `|`.
-    let opts_sep = Options::new()
-        .with_pivot_separator("|")
-        .with_row_id_field("__row_id");
+    // 2. Multi-column pivot (`active` + `sport`) including NULL pivot value (default separator `_`).
     let req_multi = parse_req(json!({
         "pivotMode": true,
         "rowGroupCols": [],
@@ -1659,24 +967,18 @@ async fn server_side_pivoting_single_multi_nulls_sorting_and_caps() {
         ],
         "valueCols": [{ "id": "gold", "field": "gold", "aggFunc": "sum" }]
     }));
-    let resp_multi = get_rows_with_options(df.clone(), &req_multi, &opts_sep)
-        .await
-        .unwrap();
-    // With rowGroupCols empty and valueCols non-empty -> 1 root summary row with synthetic row ID.
+    let resp_multi = get_rows(df.clone(), &req_multi).await.unwrap();
+    // With rowGroupCols empty and valueCols non-empty -> 1 root summary row.
     assert_eq!(resp_multi.row_count, Some(1));
     assert_eq!(resp_multi.row_data.len(), 1);
-    assert_eq!(
-        resp_multi.row_data[0]["__row_id"],
-        json!(r#"g:["__pivot_root__"]"#)
-    );
     let fields = resp_multi.pivot_result_fields.unwrap();
     assert_eq!(
         fields,
-        vec!["false|Track|gold", "true|Swimming|gold", "null|Track|gold"]
+        vec!["false_Track_gold", "true_Swimming_gold", "null_Track_gold"]
     );
-    assert_eq!(resp_multi.row_data[0]["false|Track|gold"], json!(6)); // 2 + 4
-    assert_eq!(resp_multi.row_data[0]["true|Swimming|gold"], json!(9)); // 5 + 3 + 1
-    assert_eq!(resp_multi.row_data[0]["null|Track|gold"], Value::Null);
+    assert_eq!(resp_multi.row_data[0]["false_Track_gold"], json!(6)); // 2 + 4
+    assert_eq!(resp_multi.row_data[0]["true_Swimming_gold"], json!(9)); // 5 + 3 + 1
+    assert_eq!(resp_multi.row_data[0]["null_Track_gold"], Value::Null);
 
     // 3. pivotMode: true with pivotCols empty -> pure aggregation (never returns raw leaf rows).
     let req_pivot_no_cols = parse_req(json!({
@@ -1734,13 +1036,6 @@ async fn server_side_pivoting_single_multi_nulls_sorting_and_caps() {
     assert_eq!(resp_fl.row_data[0]["Swimming_last_athlete"], json!("Alice"));
     assert_eq!(resp_fl.row_data[0]["Track_first_athlete"], json!("Bob"));
     assert_eq!(resp_fl.row_data[0]["Track_last_athlete"], json!("Bob"));
-
-    // 6. `max_pivot_columns` safety cap returns Error::TooManyPivotColumns.
-    let opts_cap = Options::new().with_max_pivot_columns(Some(1));
-    assert!(matches!(
-        get_rows_with_options(df, &req_single, &opts_cap).await,
-        Err(Error::TooManyPivotColumns { count: 2, max: 1 })
-    ));
 }
 
 #[tokio::test]
@@ -1762,10 +1057,7 @@ async fn grand_total_row_non_pivoted_and_pivoted_with_filters() {
         },
         "needsGrandTotal": true
     }));
-    let opts_rid = Options::new().with_row_id_field("__row_id");
-    let resp_gt = get_rows_with_options(df.clone(), &req_gt_json, &opts_rid)
-        .await
-        .unwrap();
+    let resp_gt = get_rows(df.clone(), &req_gt_json).await.unwrap();
     assert_eq!(resp_gt.row_data.len(), 1); // paginated
     assert_eq!(resp_gt.row_count, Some(2));
     let gt = resp_gt.grand_total_data.expect("expected grandTotalData");
@@ -1776,26 +1068,23 @@ async fn grand_total_row_non_pivoted_and_pivoted_with_filters() {
     assert_eq!(gt["gold"], json!(14)); // USA(5+2) + Canada(3+4)
     assert_eq!(gt["score"], json!(9.5));
 
-    // 2. Non-pivoted grand total via builder `.with_needs_grand_total(true)`.
-    let req_builder = parse_req(json!({
+    // 2. Non-pivoted grand total via `needs_grand_total` field.
+    let mut req_builder = parse_req(json!({
         "rowGroupCols": [{ "id": "country", "field": "country" }],
         "valueCols": [{ "id": "gold", "field": "gold", "aggFunc": "sum" }]
-    }))
-    .with_needs_grand_total(true);
-    assert!(req_builder.needs_grand_total());
+    }));
+    req_builder.needs_grand_total = true;
     let resp_builder = get_rows(df.clone(), &req_builder).await.unwrap();
     assert_eq!(resp_builder.grand_total_data.unwrap()["gold"], json!(15));
 
-    // 3. `Options::new().with_grand_total(true)` computes grand total on root queries only.
-    let opts_gt = Options::new().with_grand_total(true);
+    // 3. `needsGrandTotal: true` computes grand total on root queries only.
     let req_root = parse_req(json!({
         "rowGroupCols": [{ "id": "country", "field": "country" }],
         "valueCols": [{ "id": "gold", "field": "gold", "aggFunc": "sum" }],
-        "groupKeys": []
+        "groupKeys": [],
+        "needsGrandTotal": true
     }));
-    let resp_root = get_rows_with_options(df.clone(), &req_root, &opts_gt)
-        .await
-        .unwrap();
+    let resp_root = get_rows(df.clone(), &req_root).await.unwrap();
     assert_eq!(resp_root.grand_total_data.unwrap()["gold"], json!(15));
 
     let req_child = parse_req(json!({
@@ -1804,11 +1093,10 @@ async fn grand_total_row_non_pivoted_and_pivoted_with_filters() {
             { "id": "sport", "field": "sport" }
         ],
         "valueCols": [{ "id": "gold", "field": "gold", "aggFunc": "sum" }],
-        "groupKeys": ["USA"]
+        "groupKeys": ["USA"],
+        "needsGrandTotal": true
     }));
-    let resp_child = get_rows_with_options(df.clone(), &req_child, &opts_gt)
-        .await
-        .unwrap();
+    let resp_child = get_rows(df.clone(), &req_child).await.unwrap();
     assert_eq!(resp_child.grand_total_data, None);
 
     // 4. Pivoted grand total reuses pivot aggregation expressions and stays consistent with filterModel.

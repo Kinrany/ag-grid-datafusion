@@ -96,7 +96,7 @@ function renderPlan() {
 }
 
 function updateInspector(requestObj, result) {
-  const { response, logicalPlan, optimizedPlan, executionMs, isGrouping } = result;
+  const { response, logicalPlan, optimizedPlan, executionMs } = result;
   const start = requestObj.startRow ?? 0;
   const returned = response.rowData?.length ?? 0;
   const end = start + returned;
@@ -113,6 +113,9 @@ function updateInspector(requestObj, result) {
   els.metricTotal.textContent = total != null ? fmtInt.format(total) : "—";
 
   els.inspectorLatency.textContent = latencyStr;
+  const isGrouping =
+    Boolean(requestObj.pivotMode) ||
+    (requestObj.rowGroupCols?.length ?? 0) > (requestObj.groupKeys?.length ?? 0);
   els.inspectorGrouping.textContent = response.pivotResultFields
     ? "Pivoted"
     : isGrouping

@@ -1,34 +1,28 @@
 [workspace]
 resolver = "3"
 members = [
-    "pkg/ag-grid-datafusion",
-    "pkg/demo",
+  "pkg/ag-grid-datafusion",
+  "pkg/demo",
 ]
 default-members = ["pkg/ag-grid-datafusion"]
 
 [workspace.package]
 edition = "2024"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/kinrany/ag-grid-datafusion.git"
 homepage = "https://github.com/kinrany/ag-grid-datafusion"
+repository = "https://github.com/kinrany/ag-grid-datafusion.git"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-arrow-array = { version = "60", default-features = false }
-arrow-json = { version = "60", default-features = false }
-arrow-schema = { version = "60", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-datafusion = { version = "56", default-features = false, features = ["string_expressions", "unicode_expressions"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
+arrow-array = { version = "60.2.0", default-features = false }
+arrow-schema = { version = "60.2.0", default-features = false }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["string_expressions", "unicode_expressions"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [profile.wasm-release]
 inherits = "release"
 opt-level = "s"
 lto = true
-codegen-units = 1
 panic = "abort"
-
-# Avoid compiling zstd-sys C sources for wasm32-unknown-unknown (no wasm32 C toolchain required).
-[patch.crates-io]
-zstd = { path = "pkg/demo/patches/zstd-stub" }
+codegen-units = 1

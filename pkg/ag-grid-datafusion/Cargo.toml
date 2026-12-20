@@ -14,21 +14,20 @@ publish = true
 
 [features]
 default = []
+axum = ["dep:axum"]
 parquet = ["datafusion/parquet"]
 sql = ["datafusion/sql"]
 
 [dependencies]
 arrow-array.workspace = true
-arrow-json.workspace = true
+arrow-json = { version = "60.2.0", default-features = false }
 arrow-schema.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["json", "macros"], optional = true }
 chrono.workspace = true
 datafusion.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+thiserror = "2.0.21"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }

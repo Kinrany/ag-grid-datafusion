@@ -1,4 +1,4 @@
-//! Minimal pure-Rust stub of the `zstd` crate used only by `demo/` when compiling
+//! Minimal pure-Rust stub of the `zstd` crate used only by `pkg/demo` when compiling
 //! DataFusion to `wasm32-unknown-unknown` without a C cross-compiler.
 //!
 //! DataFusion's `arrow-ipc` dependency enables `zstd`, which pulls in `zstd-sys` (C code).
