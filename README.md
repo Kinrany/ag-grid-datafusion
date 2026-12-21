@@ -7,23 +7,21 @@
 
 Serve [AG Grid](https://www.ag-grid.com/) Server-Side Row Model (SSRM) and Community Infinite Row Model requests directly from [Apache DataFusion](https://datafusion.apache.org/).
 
-Pass any DataFusion `DataFrame` (Parquet, CSV, Arrow `RecordBatch`, object stores, or custom `TableProvider`) and translate AG Grid `GetRowsRequest` payloads into DataFusion logical plans and JSON row responses. Also compiles cleanly to `wasm32-unknown-unknown`!
+Pass any DataFusion `DataFrame` (Parquet, CSV, Arrow `RecordBatch`, object stores, or custom `TableProvider`) and execute AG Grid `Request` payloads via `Request::execute(df)` to receive a JSON-ready `Response`.
 
 ## Features (`v0.2.0`)
 
 | Feature | Details |
 | --- | --- |
-| **Pagination** | Block slicing (`startRow`, `endRow`) with accurate `rowCount` and deterministic tie-breaker sorting (`unique_key` / active group column) |
-| **Row Identity (`getRowId`)** | Collision-free synthetic `row_id_field` across leaf rows (positional `"r:<n>"` fallback, named `unique_key`, computed `unique_exprs`, optional `hide_unique_key`) and multi-level row groups, plus structured `RowId` parsing |
-| **Row Selection** | Resolve AG Grid SSRM `RowSelection` (`IServerSideSelectionState`, recursive `IServerSideGroupSelectionState`, or `Vec<RowId>`) back to a DataFusion `DataFrame` via `filter_by_row_ids` and `filter_by_selection` |
-| **Sorting** | Multi-column sorting, configurable null ordering, and `ag-Grid-AutoColumn` mapping when grouping |
-| **Column Filters** | Schema-aware `text` (case-insensitive or sensitive, `LIKE` escaping, `blank`/`notBlank`), `number` & `bigint`, `date` (`Date32`/`Date64`/`Timestamp`/`Utf8`), `boolean`, `set` (including `null` buckets + `distinct_values` helper), `multi`, and combined (`AND`/`OR`) filters |
+| **DataFrame-Native Execution** | Single `Request::execute(df)` method handling leaf, grouped, pivoted, count, and grand total queries |
+| **Pagination** | Block slicing (`startRow`, `endRow`) with separate row count calculation for `rowCount` and deterministic tie-breaker sorting |
+| **Sorting** | Multi-column sorting and `ag-Grid-AutoColumn` mapping when grouping |
+| **Column Filters** | Schema-aware `text` (case-insensitive, `LIKE` escaping, `blank`/`notBlank`), `number` & `bigint`, `date` (`Date32`/`Date64`/`Timestamp`/`Utf8`), `boolean`, `set` (including `null` buckets), `multi`, and combined (`AND`/`OR`) filters |
 | **Advanced Filter & Date Presets** | Full recursive `AdvancedFilterModel` (`enableAdvancedFilter: true` — `join`, `text`, `object`, `number`, `bigint`, `date`, `dateTime`, `boolean`, `set` `isAnyOf`/`isNoneOf`) plus all 22 AG Grid relative date presets (`today`, `last7Days`, `thisQuarter`, `yearToDate`, `last6Months`, etc.) |
 | **Row Grouping & Aggregations** | Multi-level `rowGroupCols` + `groupKeys` drill-down with `sum`, `avg`, `min`, `max`, `count`, `first`, and `last` |
-| **Server-Side Pivoting** | `pivotMode` + single/multi-column `pivotCols` with dynamic `pivotResultFields` discovery, sorting by generated pivot columns, configurable separator (`Options::with_pivot_separator`), and cardinality guard (`Options::with_max_pivot_columns`) |
-| **Grand Total Row** | `grandTotalData` / `needsGrandTotal` computation across both grouped and pivoted queries (`GetRowsRequest::with_needs_grand_total`, `Options::with_grand_total`) |
-| **Infinite Row Model** | AG Grid Community compatibility via `GetRowsResponse::into_infinite_rows()` |
-| **Plan Inspection** | Inspect exact DataFusion logical plans (including expanded pivot queries) via `plan_get_rows` and `PlannedQuery::rows_df` / `PlannedQuery::execute` |
+| **Server-Side Pivoting** | `pivotMode` + single/multi-column `pivotCols` with automatic pivot tuple discovery, expanded `pivotResultFields`, and sorting by generated pivot columns |
+| **Grand Total Row** | `grandTotalData` / `needsGrandTotal` computation across both grouped and pivoted queries |
+| **Typed API** | Re-exports `Request`, `Response`, `Error`, `Result`, and (with `axum`) `AxumHandler` |
 
 ## Installation
 
@@ -33,13 +31,14 @@ cargo add ag-grid-datafusion
 
 Optional Cargo features:
 
+- `axum` — enables `AxumHandler::rows` and `axum::response::IntoResponse` for `Error`
 - `parquet` — enables `datafusion/parquet`
 - `sql` — enables `datafusion/sql`
 
 ## Quick Start
 
 ```rust
-use ag_grid_datafusion::GetRowsRequest;
+use ag_grid_datafusion::Request;
 use datafusion::prelude::SessionContext;
 
 #[tokio::main]
@@ -49,7 +48,7 @@ async fn main() -> ag_grid_datafusion::Result<()> {
     // ctx.register_batch("athletes", batch)?;
     let df = ctx.table("athletes").await?;
 
-    let request: GetRowsRequest = serde_json::from_str(
+    let request: Request = serde_json::from_str(
         r#"{
             "startRow": 0,
             "endRow": 100,
@@ -57,59 +56,33 @@ async fn main() -> ag_grid_datafusion::Result<()> {
         }"#,
     )?;
 
-    let response = ag_grid_datafusion::get_rows(df, &request).await?;
+    let response = request.execute(df).await?;
     println!(
         "returned {} of {:?} rows",
         response.row_data.len(),
         response.row_count
     );
-
-    // For AG Grid Community Infinite Row Model:
-    // let infinite = response.into_infinite_rows();
     Ok(())
 }
 ```
 
-### Deterministic Pagination & `getRowId`
-
-Configure a unique key column (or composite key) and an optional synthetic `row_id_field` via `Options` to guarantee deterministic tie-breaker sorting across partitions and emit collision-free row IDs for AG Grid's `getRowId`:
-
-```rust,ignore
-use ag_grid_datafusion::{Options, get_rows_with_options};
-
-let options = Options::new()
-    .with_id_column("id") // or .with_unique_key(["tenant_id", "order_id"])
-    .with_row_id_field("__row_id");
-
-let response = get_rows_with_options(df, &request, &options).await?;
-```
-
-Then in AG Grid:
-
-```js
-const gridOptions = {
-  getRowId: (params) => params.data.__row_id,
-};
-```
-
 ### Axum Integration
 
-HTTP integration is a thin wrapper around `ag_grid_datafusion::get_rows`:
+Enable the optional `axum` feature (`cargo add ag-grid-datafusion --features axum`) to mount `AxumHandler::rows` directly on a `Router` without a wrapper closure:
 
 ```rust,ignore
-use ag_grid_datafusion::{GetRowsRequest, GetRowsResponse};
-use axum::{Json, extract::State, http::StatusCode};
-use datafusion::prelude::DataFrame;
+use ag_grid_datafusion::AxumHandler;
+use axum::{Router, routing::post};
+use datafusion::prelude::SessionContext;
 
-async fn rows(
-    State(df): State<DataFrame>,
-    Json(req): Json<GetRowsRequest>,
-) -> Result<Json<GetRowsResponse>, StatusCode> {
-    ag_grid_datafusion::get_rows(df, &req)
-        .await
-        .map(Json)
-        .map_err(|_| StatusCode::BAD_REQUEST)
-}
+let ctx = SessionContext::new();
+// Register tables/batches on `ctx`...
+let df = ctx.table("athletes").await?;
+let handler = AxumHandler::new(df);
+
+let app: Router = Router::new()
+    .route("/rows", post(AxumHandler::rows))
+    .with_state(handler);
 ```
 
 ## Interactive WASM Demo

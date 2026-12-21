@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ag_grid_datafusion::{GetRowsRequest, GetRowsResponse, Options};
+use ag_grid_datafusion::{RequestJson as Request, ResponseJson as Response};
 use arrow_array::{BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::Column;
@@ -8,7 +8,7 @@ use datafusion::datasource::MemTable;
 use datafusion::datasource::default_table_source::provider_as_source;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::{JoinType, LogicalPlanBuilder};
+use datafusion::logical_expr::JoinType;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, col};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -81,11 +81,10 @@ const CUSTOMER_SUFFIXES: &[&str] = &[
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QueryResultPayload {
-    response: GetRowsResponse,
+    response: Response,
     logical_plan: String,
     optimized_plan: String,
     execution_ms: f64,
-    is_grouping: bool,
 }
 
 /// Deterministic PRNG (xorshift64*) so dataset generation is fast, reproducible,
@@ -320,7 +319,6 @@ fn generate_star_schema(row_count: usize) -> Result<StarSchemaBatches, String> {
 pub struct WasmGridEngine {
     df: DataFrame,
     row_count: usize,
-    options: Options,
 }
 
 fn register_named_table(
@@ -338,7 +336,7 @@ fn register_named_table(
         Arc::clone(&table) as Arc<dyn datafusion::datasource::TableProvider>,
     )
     .map_err(|e| JsError::new(&format!("failed to register {name} table: {e}")))?;
-    let plan = LogicalPlanBuilder::scan(
+    let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
         name,
         provider_as_source(table as Arc<dyn datafusion::datasource::TableProvider>),
         None,
@@ -409,14 +407,9 @@ impl WasmGridEngine {
             ])
             .map_err(|e| JsError::new(&format!("failed to project joined columns: {e}")))?;
 
-        let options = Options::new()
-            .with_id_column("id")
-            .with_row_id_field("__row_id");
-
         Ok(Self {
             df,
             row_count: count,
-            options,
         })
     }
 
@@ -426,33 +419,21 @@ impl WasmGridEngine {
     }
 
     pub async fn get_rows(&self, request_json: &str) -> Result<String, JsError> {
-        let request: GetRowsRequest = serde_json::from_str(request_json)
-            .map_err(|e| JsError::new(&format!("invalid GetRowsRequest JSON: {e}")))?;
+        let request: Request = serde_json::from_str(request_json)
+            .map_err(|e| JsError::new(&format!("invalid Request JSON: {e}")))?;
 
         let start = now_ms();
-        let planned = ag_grid_datafusion::plan_get_rows(self.df.clone(), &request, &self.options)
-            .await
-            .map_err(|e| JsError::new(&format!("query planning failed: {e}")))?;
-
-        let logical_plan = format!("{}", planned.rows_df.logical_plan().display_indent());
-        let optimized_plan = match planned.rows_df.clone().into_optimized_plan() {
-            Ok(plan) => format!("{}", plan.display_indent()),
-            Err(_) => logical_plan.clone(),
-        };
-        let is_grouping = planned.is_grouping;
-
-        let response = planned
-            .execute()
+        let response = request
+            .execute(self.df.clone())
             .await
             .map_err(|e| JsError::new(&format!("query execution failed: {e}")))?;
         let execution_ms = (now_ms() - start).max(0.0);
 
         let payload = QueryResultPayload {
             response,
-            logical_plan,
-            optimized_plan,
+            logical_plan: String::new(),
+            optimized_plan: String::new(),
             execution_ms,
-            is_grouping,
         };
 
         serde_json::to_string(&payload)
@@ -460,14 +441,21 @@ impl WasmGridEngine {
     }
 
     pub async fn distinct_values(&self, col_id: &str) -> Result<String, JsError> {
-        let values = ag_grid_datafusion::distinct_values_with_options(
-            self.df.clone(),
-            col_id,
-            None,
-            &self.options,
-        )
-        .await
-        .map_err(|e| JsError::new(&format!("distinct_values failed: {e}")))?;
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "rowGroupCols": [{ "id": col_id, "field": col_id }],
+            "valueCols": [],
+            "sortModel": [{ "colId": col_id, "sort": "asc" }]
+        }))
+        .map_err(|e| JsError::new(&format!("distinct_values request failed: {e}")))?;
+        let response = request
+            .execute(self.df.clone())
+            .await
+            .map_err(|e| JsError::new(&format!("distinct_values execution failed: {e}")))?;
+        let values: Vec<serde_json::Value> = response
+            .row_data
+            .into_iter()
+            .map(|mut map| map.remove(col_id).unwrap_or(serde_json::Value::Null))
+            .collect();
 
         serde_json::to_string(&values)
             .map_err(|e| JsError::new(&format!("failed to serialize distinct values: {e}")))

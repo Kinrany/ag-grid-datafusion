@@ -1,10 +1,10 @@
-//! Serve AG Grid Server-Side Row Model (SSRM) and Community Infinite Row Model requests
-//! using [Apache DataFusion](https://datafusion.apache.org/).
+//! Serve AG Grid Server-Side Row Model (SSRM) requests using
+//! [Apache DataFusion](https://datafusion.apache.org/).
 //!
 //! # Quick Start
 //!
 //! ```no_run
-//! use ag_grid_datafusion::GetRowsRequest;
+//! use ag_grid_datafusion::RequestJson;
 //! use datafusion::prelude::SessionContext;
 //!
 //! # async fn example() -> ag_grid_datafusion::Result<()> {
@@ -13,28 +13,27 @@
 //! // ctx.register_batch("athletes", batch)?;
 //! let df = ctx.table("athletes").await?;
 //!
-//! let request: GetRowsRequest = serde_json::from_str(r#"{
+//! let request: RequestJson = serde_json::from_str(r#"{
 //!     "startRow": 0,
 //!     "endRow": 100,
 //!     "sortModel": [{ "colId": "gold", "sort": "desc" }]
 //! }"#)?;
 //!
-//! let response = ag_grid_datafusion::get_rows(df, &request).await?;
+//! let response = request.execute(df).await?;
 //! println!("returned {} of {:?} rows", response.row_data.len(), response.row_count);
 //! # Ok(())
 //! # }
 //! ```
 
+#[cfg(feature = "axum")]
+mod axum;
+pub mod core;
 mod error;
 mod filter;
-mod query;
-mod selection;
-mod types;
+pub mod wire;
 
+#[cfg(feature = "axum")]
+pub use axum::AxumHandler;
+pub use core::{Request, Response};
 pub use error::{Error, Result};
-pub use query::{
-    Options, PlannedQuery, distinct_values, distinct_values_with_options, get_rows,
-    get_rows_with_options, plan_get_rows,
-};
-pub use selection::{RowId, RowSelection, filter_by_row_ids, filter_by_selection};
-pub use types::{FilterModel, GetRowsRequest, GetRowsResponse, InfiniteRowsResponse};
+pub use wire::{RequestJson, ResponseJson};
